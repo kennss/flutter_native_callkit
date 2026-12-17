@@ -1,0 +1,13 @@
+flutter_native_callkit
+Copyright 2026 Kennt Kim, Calida Lab
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+It is an independent implementation written against Apple's CallKit and
+PushKit and Android's Jetpack Core-Telecom (androidx.core:core-telecom,
+Apache License 2.0). The behaviour of flutter_callkit_incoming
+(https://github.com/hiennguyen92/flutter_callkit_incoming, MIT License) was
+studied as a reference; any code taken from it is listed below with its
+copyright notice.
+
+Code taken from other projects: none.
