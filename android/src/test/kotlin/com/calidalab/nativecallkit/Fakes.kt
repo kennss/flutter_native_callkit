@@ -5,7 +5,8 @@
  * @author      Kennt Kim
  * @company     Calida Lab
  * @created     2026-12-18
- * @lastUpdated 2026-12-18
+ * @lastUpdated 2026-12-18 (design 7th: generated ids, a settable host, a reentrant disconnect, a platform that
+ *              throws while showing)
  *
  * @functions
  *  - FakeTelecom / FakeControl: addCall records the events object; the test drives Telecom
@@ -27,6 +28,8 @@ class FakeControl : TelecomControl {
     val routeRequests = mutableListOf<AudioRoute>()
     var routeResult = RouteResult.DONE
     var log: MutableList<String>? = null
+    /** Runs inside disconnect, as Telecom may on Main.immediate (the call's end reaching us before it returns). */
+    var duringDisconnect: ((Int) -> Unit)? = null
 
     override suspend fun answer(): Boolean {
         log?.add("telecom.answer")
@@ -40,6 +43,7 @@ class FakeControl : TelecomControl {
 
     override suspend fun disconnect(code: Int): Boolean {
         disconnects.add(code)
+        duringDisconnect?.invoke(code)
         return true
     }
 
@@ -68,6 +72,8 @@ class FakeTelecom : TelecomPort {
 
 class FakePlatform(private val log: MutableList<String>) : PlatformPort {
     var micAllowed = true
+    /** foreground throws, as a refused notification or service would (design §7.1). */
+    var failForeground = false
     val foregrounds = mutableListOf<Pair<NotificationKind, Boolean>>()
     val ending = mutableListOf<Int>()
     val cancelled = mutableListOf<Int>()
@@ -76,6 +82,7 @@ class FakePlatform(private val log: MutableList<String>) : PlatformPort {
     var incomingScreens = 0
 
     override fun foreground(r: CallRecord, kind: NotificationKind, mic: Boolean, onMic: (Boolean) -> Unit) {
+        if (failForeground) throw IllegalStateException("refused")
         foregrounds.add(kind to mic)
         log.add("foreground ${kind.name} mic=$mic")
         onMic(mic && micAllowed)
@@ -162,8 +169,9 @@ class ManualScheduler : SchedulerPort {
     }
 }
 
-const val ID_A = "0f1e2d3c-4b5a-4968-8776-655443322110"
-const val ID_B = "1a2b3c4d-5e6f-4a1b-8c2d-3e4f5a6b7c8d"
+/** Generated per run (CONVENTIONS.md §9); java.util.UUID prints lowercase. */
+val ID_A: String = java.util.UUID.randomUUID().toString()
+val ID_B: String = java.util.UUID.randomUUID().toString()
 
 class Rig(ringSeconds: Int = 35) {
     val log = mutableListOf<String>()
@@ -173,6 +181,7 @@ class Rig(ringSeconds: Int = 35) {
     val tones = FakeTones()
     val audio = FakeAudio()
     val scheduler = ManualScheduler()
+    val host = MutableHostState()
     val controller = CallController(
         config = CallKitConfig(ringSeconds, 0, null, 0, 0, 0),
         anonymousLabel = "Test Call",
@@ -184,6 +193,7 @@ class Rig(ringSeconds: Int = 35) {
         scheduler = scheduler,
         scope = CoroutineScope(Dispatchers.Unconfined),
         clock = { scheduler.now },
+        host = host,
     )
     val events = mutableListOf<Map<*, *>>()
 

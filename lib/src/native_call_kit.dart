@@ -5,7 +5,7 @@
 /// @author      Kennt Kim
 /// @company     Calida Lab
 /// @created     2026-12-18
-/// @lastUpdated 2026-12-18
+/// @lastUpdated 2026-12-18 (design 7th: label / extra out of range is invalidArgument)
 ///
 /// @functions
 ///  - NativeCallKit methods: the API of design §5 — each method answers exactly once or throws CallKitException
@@ -129,7 +129,8 @@ abstract final class NativeCallKit {
   }, isBroadcast: true);
 
   /// An incoming call (Android: every path; iOS: paths other than PushKit).
-  /// Shown anonymously; a name comes only with [updateLabel] (I-5).
+  /// Shown anonymously; a name comes only with [updateLabel] (I-5). A report of
+  /// an id the system is still adding gets that first report's result.
   static Future<void> reportIncoming(String id, {Map<String, String> extra = const {}}) async {
     _checkId(id);
     _checkExtra(extra);
@@ -137,7 +138,8 @@ abstract final class NativeCallKit {
   }
 
   /// An outgoing call. Throws [CallKitErrorCode.failed] or [CallKitErrorCode.busy]
-  /// when it cannot start; the app then folds the call (D-17).
+  /// when it cannot start; the app then folds the call (D-17). The same id again
+  /// only applies a new [label] and gets the first start's result.
   static Future<void> startOutgoing(String id, {String? label}) async {
     _checkId(id);
     if (label != null) _checkLabel(label);
@@ -147,10 +149,12 @@ abstract final class NativeCallKit {
   /// iOS: the outgoing call started connecting. Android: no effect.
   static Future<void> reportConnecting(String id) => _call('reportConnecting', id);
 
-  /// The media is connected (iOS connectedAt, Android setActive).
+  /// The media is connected (iOS connectedAt, Android setActive). An incoming
+  /// call must be answered first, else [CallKitErrorCode.failed].
   static Future<void> reportConnected(String id) => _call('reportConnected', id);
 
-  /// The name shown for the call, in memory only (I-5).
+  /// The name shown for the call, in memory only (I-5). A new name raises the
+  /// record's seq.
   static Future<void> updateLabel(String id, String label) async {
     _checkId(id);
     _checkLabel(label);
@@ -219,7 +223,7 @@ abstract final class NativeCallKit {
     await _transport.invoke('playTone', {'id': id, 'tone': tone.name});
   }
 
-  /// Stops the call's tone.
+  /// Stops the call's tone; an unknown or ended id is not an error.
   static Future<void> stopTone(String id) => _call('stopTone', id);
 
   static Future<void> _call(String method, String id) async {
@@ -232,16 +236,16 @@ abstract final class NativeCallKit {
   }
 
   static void _checkLabel(String label) {
-    if (label.length > maxLabelLength) throw const CallKitException(CallKitErrorCode.invalidId, 'label too long');
+    if (label.length > maxLabelLength) throw const CallKitException(CallKitErrorCode.invalidArgument, 'label too long');
   }
 
   static void _checkExtra(Map<String, String> extra) {
     if (extra.length > maxExtraEntries) {
-      throw const CallKitException(CallKitErrorCode.invalidId, 'too many extra entries');
+      throw const CallKitException(CallKitErrorCode.invalidArgument, 'too many extra entries');
     }
     for (final e in extra.entries) {
       if (e.key.isEmpty || e.key.length > maxExtraKeyLength || e.value.length > maxExtraValueLength) {
-        throw const CallKitException(CallKitErrorCode.invalidId, 'extra entry out of range');
+        throw const CallKitException(CallKitErrorCode.invalidArgument, 'extra entry out of range');
       }
     }
   }

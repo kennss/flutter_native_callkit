@@ -6,7 +6,7 @@
 // @author      Kennt Kim
 // @company     Calida Lab
 // @created     2026-12-18
-// @lastUpdated 2026-12-18
+// @lastUpdated 2026-12-18 (design 7th: what reportAndFail reports, push rule 1)
 //
 // @functions
 //  - NativeCallKit.start(pushDelegate:hostDelegate:): call from application(_:didFinishLaunchingWithOptions:)
@@ -28,9 +28,10 @@ public enum NativeCallKitPushDecision {
     /// Report the call [callId] (lowercase UUID) with [extra] (e.g. a push
     /// nonce; memory only, never logged).
     case report(callId: String, extra: [String: String])
-    /// The push must be reported but cannot become a call (device locked
-    /// before first unlock, malformed payload): reported and ended at once, no
-    /// event (design §6.1).
+    /// The push cannot become a call (device locked before first unlock,
+    /// malformed payload), no event (design §6.1 rule 1): with another call
+    /// live, handled as rule 3; else a fresh UUID is reported and ended at
+    /// once — and nothing is reported when PushKit does not require it.
     case reportAndFail
 }
 

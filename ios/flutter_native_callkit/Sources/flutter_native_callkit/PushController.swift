@@ -6,7 +6,8 @@
 // @author      Kennt Kim
 // @company     Calida Lab
 // @created     2026-12-18
-// @lastUpdated 2026-12-18
+// @lastUpdated 2026-12-18 (design 7th: rule 1 handles another live call like rule 3, and reports nothing when
+//              the push needs no report)
 //
 // @functions
 //  - PushController.handle(payload:mustReport:completion:): rules 1–4 of design §6.1
@@ -78,9 +79,13 @@ final class PushController: NSObject, PKPushRegistryDelegate {
               CallIds.isValid(callId), CallIds.isValidExtra(extra) else {
             // Rule 1: no delegate, malformed, or the app cannot take a call.
             if let other = store.liveRecord {
-                if mustReport { controller.reportExisting(other, done: done) } else { done() }
-            } else {
+                reportForOther(other, mustReport: mustReport, done: done)
+            } else if mustReport {
                 controller.reportAndEnd(reason: .failed, done: done)
+            } else {
+                // No obligation: no "failed call" flash for a push nobody must see (X-07).
+                Log.info("push not reported (mustReport false)")
+                done()
             }
             return
         }
@@ -106,20 +111,25 @@ final class PushController: NSObject, PKPushRegistryDelegate {
         }
         if let other = store.liveRecord {
             // Rule 3: another call is alive (I-2). No event; busy is the socket path's.
-            // A live call CallKit never showed has no UUID to report again: a
-            // fresh one is reported and ended (the brief UI cannot be avoided, I-9).
-            if !mustReport {
-                done()
-            } else if other.systemUi {
-                controller.reportExisting(other, done: done)
-            } else {
-                controller.reportAndEnd(reason: .failed, done: done)
-            }
+            reportForOther(other, mustReport: mustReport, done: done)
             return
         }
         // Rule 4: a new call — reported even when mustReport is false (the push
         // may be the only ring when the socket missed the invite).
         controller.reportFromPush(id: callId, extra: extra, done: done)
+    }
+
+    /// Rules 1 and 3 with another call alive: its UUID again when CallKit shows
+    /// it; a live call CallKit never showed has no UUID to report again, so a
+    /// fresh one is reported and ended (the brief UI cannot be avoided, I-9).
+    private func reportForOther(_ other: CallRecord, mustReport: Bool, done: @escaping () -> Void) {
+        if !mustReport {
+            done()
+        } else if other.systemUi {
+            controller.reportExisting(other, done: done)
+        } else {
+            controller.reportAndEnd(reason: .failed, done: done)
+        }
     }
 }
 

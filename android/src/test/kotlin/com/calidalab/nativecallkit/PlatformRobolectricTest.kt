@@ -145,18 +145,18 @@ class PlatformRobolectricTest {
     @Test
     fun theStoreKeepsTombstonesUntilAcknowledgedOr35Seconds() {
         val store = CallStore()
-        val r = CallRecord(ID_A, CallDirection.INCOMING, CallPhase.RINGING, emptyMap(), null, 0, 1)
+        val r = CallRecord(ID_A, CallDirection.INCOMING, CallPhase.RINGING, emptyMap(), null, 1)
         store.insert(r)
         assertEquals(Admission.SAME_LIVE, store.admit(ID_A))
         assertEquals(Admission.BUSY, store.admit(ID_B))
         store.end(r, EndCause.REMOTE_ENDED, 0)
         assertEquals(Admission.ALREADY_ENDED, store.admit(ID_A))
         assertEquals(Admission.NEW, store.admit(ID_B))
-        assertTrue(store.hasPendingEnd())
+        assertTrue(AckKind.ENDED in store.tombstone(ID_A)!!.pendingAcks)
         store.acknowledge(ID_A, AckKind.ENDED)
         assertNull(store.tombstone(ID_A))
         assertTrue(store.isRecentlyEnded(ID_A))
         store.expire(35_000)
-        assertFalse(store.knows(ID_A))
+        assertFalse(store.hasCall(ID_A) || store.isRecentlyEnded(ID_A))
     }
 }

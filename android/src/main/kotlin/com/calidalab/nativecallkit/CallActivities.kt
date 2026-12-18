@@ -8,8 +8,8 @@
  * @author      Kennt Kim
  * @company     Calida Lab
  * @created     2026-12-18
- * @lastUpdated 2026-12-18 (second review: the full-screen Decline opens the host when no main engine is
- *              alive, through one helper with DeclineActivity)
+ * @lastUpdated 2026-12-18 (design 7th: the 60 s close is cleared when the Activity goes, so an ended
+ *              Activity is not held for it)
  *
  * @functions
  *  - IncomingCallActivity: the ringing screen — label from memory only, Answer / Decline
@@ -36,6 +36,16 @@ import android.widget.TextView
 /** An answering screen gives up waiting for the host after this long. */
 private const val HOST_WAIT_MS = 60_000L
 
+/** The answering screens' give-up timer; cleared in onDestroy (design §7.7). */
+private class CloseTimer(activity: Activity) {
+    private val handler = Handler(Looper.getMainLooper())
+    private val close = Runnable { activity.finish() }
+
+    fun start() = handler.postDelayed(close, HOST_WAIT_MS)
+
+    fun clear() = handler.removeCallbacks(close)
+}
+
 private fun Activity.secureOverLock() {
     setShowWhenLocked(true)
     setTurnScreenOn(true)
@@ -49,6 +59,7 @@ class IncomingCallActivity : Activity() {
     /** Answered here: stay until the host is up, so the keyguard never shows between (REQ-AND-12). */
     private var answering = false
     private val observer: () -> Unit = { refresh() }
+    private val timer = CloseTimer(this)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -77,7 +88,7 @@ class IncomingCallActivity : Activity() {
                 val r = controller.ringingCall ?: return@setOnClickListener finish()
                 answering = true
                 controller.answerFromUi(r.id)
-                Handler(Looper.getMainLooper()).postDelayed({ finish() }, HOST_WAIT_MS)
+                timer.start()
                 refresh()
             }
         })
@@ -108,6 +119,7 @@ class IncomingCallActivity : Activity() {
     }
 
     override fun onDestroy() {
+        timer.clear()
         controller.unobserve(observer)
         super.onDestroy()
     }
@@ -116,6 +128,7 @@ class IncomingCallActivity : Activity() {
 class AnswerActivity : Activity() {
     private val controller get() = CallKitCore.get(this).controller
     private val observer: () -> Unit = { closeWhenHostIsUp() }
+    private val timer = CloseTimer(this)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -129,7 +142,7 @@ class AnswerActivity : Activity() {
         // Visible window: the microphone type is allowed now (design §7.1).
         controller.answerFromUi(r.id)
         controller.observe(observer)
-        Handler(Looper.getMainLooper()).postDelayed({ finish() }, HOST_WAIT_MS)
+        timer.start()
         closeWhenHostIsUp()
     }
 
@@ -141,6 +154,7 @@ class AnswerActivity : Activity() {
     }
 
     override fun onDestroy() {
+        timer.clear()
         controller.unobserve(observer)
         super.onDestroy()
     }

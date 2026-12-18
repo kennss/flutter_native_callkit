@@ -37,11 +37,14 @@ android {
     sourceSets {
         getByName("main") { java.srcDirs("src/main/kotlin") }
         getByName("test") { java.srcDirs("src/test/kotlin") }
+        getByName("androidTest") { java.srcDirs("src/androidTest/kotlin") }
     }
 
     defaultConfig {
         // core-telecom throws below 26 (design §7.1, D-1).
         minSdk = 26
+        // Emulator checks on the real core-telecom (design §12): ./gradlew :flutter_native_callkit:connectedDebugAndroidTest
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     testOptions {
@@ -71,4 +74,8 @@ dependencies {
     testImplementation("org.robolectric:robolectric:4.18.1")
     testImplementation("androidx.test:core:1.7.0")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2")
+
+    androidTestImplementation("junit:junit:4.13.2")
+    androidTestImplementation("androidx.test:runner:1.7.0")
+    androidTestImplementation("androidx.test.ext:junit:1.3.0")
 }

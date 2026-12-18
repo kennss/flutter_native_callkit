@@ -6,7 +6,7 @@
  * @author      Kennt Kim
  * @company     Calida Lab
  * @created     2026-12-18
- * @lastUpdated 2026-12-18 (hasCall: what the event hub keeps events for)
+ * @lastUpdated 2026-12-18 (design 7th: knows() and hasPendingEnd() removed — nothing read them; releaseNotification)
  *
  * @functions
  *  - CallStore.admit(id): the I-1 / I-2 check before a report or a start
@@ -14,7 +14,8 @@
  *  - CallStore.end(record, cause, nowMs): record → tombstone + recently-ended
  *  - CallStore.rememberEnded(id, nowMs): an id ended before it was known (late invite)
  *  - CallStore.acknowledge(id, kind): clear a pending ack; a tombstone with none left is removed
- *  - CallStore.expire(nowMs) / knows(id) / snapshots() / hasPendingEnd()
+ *  - CallStore.expire(nowMs) / snapshots()
+ *  - CallStore.releaseNotification(id): an ended call gives its notification id up (all ids held, design §7.1)
  *  - CallStore.hasCall(id): a record or a tombstone (the app may still need its events)
  */
 
@@ -101,11 +102,10 @@ class CallStore {
      */
     fun hasCall(id: String): Boolean = records.containsKey(id) || tombstones.containsKey(id)
 
-    fun knows(id: String): Boolean =
-        records.containsKey(id) || tombstones.containsKey(id) || recentlyEnded.containsKey(id)
-
-    /** A tombstone the app has not acknowledged as ended yet (keeps the process alive, design §7.4). */
-    fun hasPendingEnd(): Boolean = tombstones.values.any { AckKind.ENDED in it.pendingAcks }
+    /** The ended call keeps its events but no notification: its id goes to a new call. */
+    fun releaseNotification(id: String) {
+        tombstones[id]?.let { tombstones[id] = it.copy(notificationId = CallNotifications.NO_NOTIFICATION, shown = false) }
+    }
 
     fun snapshots(): List<Map<String, Any?>> =
         records.values.map { it.snapshot() } + tombstones.values.sortedBy { it.endedAtMs }.map { it.snapshot() }

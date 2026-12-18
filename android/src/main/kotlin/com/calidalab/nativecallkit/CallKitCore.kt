@@ -6,8 +6,7 @@
  * @author      Kennt Kim
  * @company     Calida Lab
  * @created     2026-12-18
- * @lastUpdated 2026-12-18 (second review: several hosts, a finishing host is gone, queued starts follow the end,
- *              a plain notification when no foreground service is possible)
+ * @lastUpdated 2026-12-18 (design 7th: the controller reads the host state live from HostTracker)
  *
  * @functions
  *  - CallKitCore.get(context): the process core (created on first use with the application context)
@@ -83,6 +82,7 @@ class CallKitCore private constructor(context: Context) {
             scheduler = HandlerScheduler(),
             scope = scope,
             clock = SystemClock::elapsedRealtime,
+            host = tracker,
         )
         tracker.controller = controller
         (context as Application).registerActivityLifecycleCallbacks(tracker)
@@ -93,15 +93,19 @@ class CallKitCore private constructor(context: Context) {
 /**
  * Follows the host activities (registerHost) through their lifecycle. More than
  * one host may exist at a time; a finishing host counts as gone, since its
- * engine is being torn down (design §7.4).
+ * engine is being torn down (design §7.4). The controller reads it live, so a
+ * host that called finish() is gone before its onPause (design §7.7).
  */
-class HostTracker : Application.ActivityLifecycleCallbacks {
+class HostTracker : Application.ActivityLifecycleCallbacks, HostState {
     var controller: CallController? = null
     private val hosts = ArrayList<WeakReference<Activity>>()
     private val resumedHosts = ArrayList<WeakReference<Activity>>()
+    /** "alive" as last told to the controller: the notification is rebuilt when it flips. */
+    private var toldAlive = false
 
-    /** A host activity exists and is not finishing (its engine is attached). */
-    val alive: Boolean get() = hosts.any { usable(it.get()) }
+    override val alive: Boolean get() = hosts.any { usable(it.get()) }
+
+    override val resumed: Boolean get() = resumedHosts.any { r -> r.get().let { usable(it) && it != null && isHost(it) } }
 
     private fun usable(a: Activity?) = a != null && !a.isFinishing
 
@@ -117,12 +121,13 @@ class HostTracker : Application.ActivityLifecycleCallbacks {
         hosts.removeAll { !usable(it.get()) }
         resumedHosts.removeAll { r -> r.get().let { !usable(it) || (it != null && !isHost(it)) } }
         val c = controller ?: return
-        val wasAlive = c.host.alive
-        c.host.alive = hosts.isNotEmpty()
-        c.host.resumed = resumedHosts.isNotEmpty()
+        val now = alive
         // The notification's decline goes to the service with an engine, else
         // to the Activity that wakes one (design §7.4).
-        if (wasAlive != c.host.alive) c.onHostChanged()
+        if (now != toldAlive) {
+            toldAlive = now
+            c.onHostChanged()
+        }
     }
 
     override fun onActivityResumed(activity: Activity) {

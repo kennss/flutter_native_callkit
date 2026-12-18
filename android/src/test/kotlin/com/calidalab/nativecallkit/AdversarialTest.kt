@@ -77,7 +77,7 @@ class AdversarialTest {
     fun dartAnswerTwiceRepliesOkTwice() {
         val rig = Rig()
         val c = rig.ringingGated()
-        rig.controller.host.resumed = true
+        rig.host.resumed = true
         val a = rig.call { rig.controller.answer(ID_A, it) }
         val b = rig.call { rig.controller.answer(ID_A, it) }
         c.answers[0].complete(true)
@@ -92,7 +92,7 @@ class AdversarialTest {
     fun answerThenEndInTheSameTick() {
         val rig = Rig()
         val c = rig.ringingGated()
-        rig.controller.host.resumed = true
+        rig.host.resumed = true
         val a = rig.call { rig.controller.answer(ID_A, it) }
         val e = rig.call { rig.controller.endCall(ID_A, EndCause.REMOTE_ENDED, it) }
         c.answers[0].complete(true)
@@ -107,7 +107,7 @@ class AdversarialTest {
     fun telecomAnswerWhileTheAppsAnswerRunsIsOneAnswer() {
         val rig = Rig()
         val c = rig.ringingGated()
-        rig.controller.host.resumed = true
+        rig.host.resumed = true
         val a = rig.call { rig.controller.answer(ID_A, it) }
         rig.telecom.events().onAnswer()
         c.answers[0].complete(true)
@@ -138,15 +138,14 @@ class AdversarialTest {
     }
 
     @Test
-    fun disconnectOnAddEntryIsForgottenWhenTelecomRefusesTheAdd() {
+    fun noCallSessionIsKeptWhenTelecomRefusesTheAddOfAnEndedCall() {
         val rig = Rig()
         rig.call { rig.controller.reportIncoming(ID_A, emptyMap(), it) }
         rig.call { rig.controller.endCall(ID_A, EndCause.REMOTE_ENDED, it) }
         rig.telecom.events().onAddFailed()
         rig.scheduler.advance(40_000)
-        val f = CallController::class.java.getDeclaredField("disconnectOnAdd").apply { isAccessible = true }
-        @Suppress("UNCHECKED_CAST")
-        val map = f.get(rig.controller) as Map<String, Int>
+        val f = CallController::class.java.getDeclaredField("sessions").apply { isAccessible = true }
+        val map = f.get(rig.controller) as Map<*, *>
         assertTrue("call id kept in memory past 35 s (I-7)", map.isEmpty())
     }
 
@@ -200,7 +199,7 @@ class AdversarialTest {
         assertTrue(rig.events.isEmpty())
         assertEquals(1, rig.controller.calls().size)
         // B is not remembered as ended: it may be reported after A.
-        assertFalse(rig.controller.store.knows(ID_B))
+        assertFalse(rig.controller.store.hasCall(ID_B) || rig.controller.store.isRecentlyEnded(ID_B))
     }
 
     // --- seq ---

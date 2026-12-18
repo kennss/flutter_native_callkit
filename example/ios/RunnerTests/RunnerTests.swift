@@ -8,12 +8,16 @@
 // @author      Kennt Kim
 // @company     Calida Lab
 // @created     2026-12-18
-// @lastUpdated 2026-12-18 (review cases: races, push rules, audio pairing, hub)
+// @lastUpdated 2026-12-18 (design 7th: generated ids, a CallKit that does not answer, Design7Tests;
+//              Review7DynamicTests of the dynamic review)
 //
 // @functions
 //  - FakeProvider / FakeController / FakeAudio / ManualScheduler / FakeTones / FakeHost / FakePushDelegate: fakes
 //  - Harness: one ProviderController + PushController on a test queue, with the events it posted
 //  - RunnerTests: the cases
+//  - Design7Tests: the 7th revision's rules (X-02, X-05, X-06, X-07, X-08, label seq, same outgoing id)
+//  - Review7DynamicTests: adversarial sequences of the dynamic review (watchdog then late completion, mute
+//    crossings, provider reset in flight, a late didDeactivate, push rules 1–3, PushKit completions)
 //
 
 import AVFoundation
@@ -49,11 +53,25 @@ final class FakeController: ControllerPort {
     var error: Error?
     /// Called with each action before the completion, like CallKit performing it.
     var perform: ((CXCallAction) -> Void)?
+    /// CallKit does not answer: neither perform nor completion until release().
+    var hold = false
+    var held: [() -> Void] = []
 
     func request(_ action: CXCallAction, completion: @escaping (Error?) -> Void) {
         actions.append(action)
-        if error == nil { perform?(action) }
-        completion(error)
+        let error = self.error
+        let run = { [weak self] in
+            if error == nil { self?.perform?(action) }
+            completion(error)
+        }
+        if hold { held.append(run) } else { run() }
+    }
+
+    /// CallKit answers the held requests now, in order.
+    func release() {
+        let pending = held
+        held = []
+        pending.forEach { $0() }
     }
 }
 
@@ -200,8 +218,9 @@ final class Harness {
     }
 }
 
-let idA = "0f1e2d3c-4b5a-4968-8776-655443322110"
-let idB = "1a2b3c4d-5e6f-4a1b-8c2d-3e4f5a6b7c8d"
+/// Generated per run (CONVENTIONS.md §9), lowercase like every call id (I-1).
+let idA = UUID().uuidString.lowercased()
+let idB = UUID().uuidString.lowercased()
 
 func failure(_ r: Result<Any?, CallKitFailure>?) -> String? {
     if case .failure(let f)? = r { return f.code }
@@ -1031,5 +1050,579 @@ final class HubPurgeTests: XCTestCase {
         h.run { $0.timedOut(UUID(uuidString: idA)!, action: "end") }
         let late = attachLate(h)
         XCTAssertTrue(late.isEmpty, "replayed: \(late.map { $0["kind"] as? String ?? "" })")
+    }
+}
+
+
+/// The rules of the design's 7th revision on iOS (§15.11): a late didDeactivate of the previous call
+/// (X-02), the 10 s watchdog of CallKit requests (X-05), a mute already asked for (X-06), push rule 1
+/// (X-07), the order of states (X-08), the label's seq and the same outgoing id.
+final class Design7Tests: XCTestCase {
+    /// Every answer a reply got, in order — a second one is a defect.
+    final class Replies {
+        var results: [Result<Any?, CallKitFailure>] = []
+        var codes: [String] { results.map { if case .failure(let f) = $0 { return f.code } else { return "ok" } } }
+    }
+
+    private func send(_ h: Harness, _ body: @escaping (ProviderController, @escaping Reply) -> Void) -> Replies {
+        let r = Replies()
+        h.run { c in body(c) { r.results.append($0) } }
+        return r
+    }
+
+    private func seq(_ h: Harness, _ id: String = idA) -> Int {
+        h.snapshots().first { $0["id"] as? String == id }?["seq"] as? Int ?? -1
+    }
+
+    private func pushNow(_ h: Harness, mustReport: Bool) -> Bool {
+        var completed = false
+        h.run { _ in h.push.handle(payload: [:], mustReport: mustReport) { completed = true } }
+        return completed
+    }
+
+    // MARK: X-02 — a late didDeactivate
+
+    func testALateDeactivateOfThePreviousCallReArmsTheNextCallsFallback() {
+        let h = Harness()
+        _ = h.call { $0.reportIncoming(id: idA, extra: [:], reply: $1) }
+        _ = h.call { $0.answer(id: idA, reply: $1) }
+        h.run { $0.didActivate(AVAudioSession.sharedInstance()) }
+        _ = h.call { $0.endCall(id: idA, cause: .remoteEnded, reply: $1) }
+        _ = h.call { $0.reportIncoming(id: idB, extra: [:], reply: $1) }
+        _ = h.call { $0.answer(id: idB, reply: $1) }
+        h.advance(2)
+        XCTAssertEqual(h.host.steps, ["activate", "deactivate", "enable"])
+        let before = h.events.count
+        // A's didDeactivate arrives after B's fallback: it closes B's enable.
+        h.run { $0.didDeactivate(AVAudioSession.sharedInstance()) }
+        XCTAssertEqual(h.host.steps, ["activate", "deactivate", "enable", "disable"])
+        XCTAssertFalse(h.events[before...].contains { $0["kind"] as? String == "audioDeactivated" },
+                       "B never had audioActivated")
+        // B waits for its session again instead of staying silent.
+        h.advance(2)
+        XCTAssertEqual(h.host.steps, ["activate", "deactivate", "enable", "disable", "enable"])
+        _ = h.call { $0.endCall(id: idB, cause: .remoteEnded, reply: $1) }
+        XCTAssertEqual(h.host.steps.last, "disable")
+    }
+
+    func testADeactivateOfAnActiveCallSendsTheEventAndWaitsAgain() {
+        let h = Harness()
+        _ = h.call { $0.reportIncoming(id: idA, extra: [:], reply: $1) }
+        _ = h.call { $0.answer(id: idA, reply: $1) }
+        h.run { $0.didActivate(AVAudioSession.sharedInstance()) }
+        h.run { $0.didDeactivate(AVAudioSession.sharedInstance()) }
+        XCTAssertEqual(h.kinds().last, "audioDeactivated")
+        h.advance(2)
+        XCTAssertEqual(h.host.steps, ["activate", "deactivate", "enable"])
+    }
+
+    // MARK: X-05 — CallKit requests that never answer
+
+    func testAnAnswerCallKitNeverAnswersGetsPlatformRefusedAt10Seconds() {
+        let h = Harness()
+        _ = h.call { $0.reportIncoming(id: idA, extra: [:], reply: $1) }
+        h.calls.hold = true
+        let a = send(h) { $0.answer(id: idA, reply: $1) }
+        let b = send(h) { $0.answer(id: idA, reply: $1) }
+        XCTAssertTrue(a.results.isEmpty)
+        h.advance(10)
+        XCTAssertEqual(a.codes, ["platformRefused"])
+        XCTAssertEqual(b.codes, ["platformRefused"])
+        // A late perform answers the call as usual; no second reply.
+        h.queue.sync { h.calls.release() }
+        h.drain()
+        XCTAssertEqual(a.codes, ["platformRefused"])
+        XCTAssertEqual(h.snapshots().first?["answered"] as? Bool, true)
+    }
+
+    func testAStartCallKitNeverAnswersFailsAndEndsTheCall() {
+        let h = Harness()
+        h.calls.hold = true
+        let s = send(h) { $0.startOutgoing(id: idA, label: nil, reply: $1) }
+        h.advance(10)
+        XCTAssertEqual(s.codes, ["failed"])
+        XCTAssertEqual(h.events.last?["cause"] as? String, "failed")
+        XCTAssertEqual(h.provider.ended.map(\.1), [.failed])
+        // A late success: the call is gone here, so CallKit ends it too.
+        h.queue.sync { h.calls.release() }
+        h.drain()
+        XCTAssertEqual(s.codes, ["failed"])
+        XCTAssertEqual(h.provider.ended.map(\.1), [.failed, .failed])
+        XCTAssertEqual(h.kinds().filter { $0 == "ended" }.count, 1)
+    }
+
+    func testAnEndCallKitNeverAnswersEndsTheCallHere() {
+        let h = Harness()
+        _ = h.call { $0.reportIncoming(id: idA, extra: [:], reply: $1) }
+        h.calls.hold = true
+        let e = send(h) { $0.endCall(id: idA, cause: .endedByApp, reply: $1) }
+        XCTAssertTrue(e.results.isEmpty)
+        h.advance(10)
+        XCTAssertEqual(e.codes, ["ok"])
+        XCTAssertEqual(h.events.last?["cause"] as? String, "endedByApp")
+        XCTAssertEqual(h.provider.ended.map(\.1), [.failed])
+        h.queue.sync { h.calls.release() }
+        h.drain()
+        XCTAssertEqual(e.codes, ["ok"])
+        XCTAssertEqual(h.kinds().filter { $0 == "ended" }.count, 1)
+    }
+
+    func testAReportCallKitNeverAnswersIsRefusedAndTheRingTimeEndsIt() {
+        let h = Harness()
+        h.provider.hold = true
+        let r = send(h) { $0.reportIncoming(id: idA, extra: [:], reply: $1) }
+        h.advance(10)
+        XCTAssertEqual(r.codes, ["platformRefused"])
+        XCTAssertEqual(h.snapshots().first?["state"] as? String, "ringing", "the record stays")
+        h.advance(26)
+        XCTAssertEqual(h.events.last?["cause"] as? String, "unanswered")
+        XCTAssertEqual(r.codes, ["platformRefused"])
+    }
+
+    func testAPushReportCallKitNeverAnswersCompletesThePushAt10Seconds() {
+        let h = Harness()
+        h.provider.hold = true
+        h.pushDelegate.decision = .report(callId: idA, extra: [:])
+        var completed = false
+        h.run { _ in h.push.handle(payload: [:], mustReport: true) { completed = true } }
+        XCTAssertFalse(completed, "PushKit waits for CallKit's report")
+        h.advance(10)
+        // The push path's reply is the PushKit completion.
+        XCTAssertTrue(completed)
+        XCTAssertEqual(h.snapshots().count, 1, "the record stays")
+    }
+
+    // MARK: X-06 — a mute already asked for
+
+    func testTheSameMuteWhileOneIsOnItsWayJoinsItAndARefusalKeepsTheRecord() {
+        let h = Harness()
+        _ = h.call { $0.reportIncoming(id: idA, extra: [:], reply: $1) }
+        _ = h.call { $0.answer(id: idA, reply: $1) }
+        h.calls.hold = true
+        h.calls.error = TestError()
+        let a = send(h) { $0.setMuted(id: idA, muted: true, reply: $1) }
+        let b = send(h) { $0.setMuted(id: idA, muted: true, reply: $1) }
+        XCTAssertEqual(h.calls.actions.filter { $0 is CXSetMutedCallAction }.count, 1, "one CallKit request")
+        XCTAssertTrue(b.results.isEmpty, "the second waits for the first")
+        XCTAssertEqual(h.snapshots().first?["muted"] as? Bool, false, "the record waits for CallKit")
+        h.queue.sync { h.calls.release() }
+        h.drain()
+        XCTAssertEqual(a.codes, ["platformRefused"])
+        XCTAssertEqual(b.codes, ["platformRefused"])
+        XCTAssertEqual(h.snapshots().first?["muted"] as? Bool, false)
+        XCTAssertEqual(h.events.last?["kind"] as? String, "muteChanged")
+        XCTAssertEqual(h.events.last?["muted"] as? Bool, false, "the app is told the real value")
+    }
+
+    func testAMuteCallKitNeverAnswersIsRefusedAt10Seconds() {
+        let h = Harness()
+        _ = h.call { $0.reportIncoming(id: idA, extra: [:], reply: $1) }
+        _ = h.call { $0.answer(id: idA, reply: $1) }
+        h.calls.hold = true
+        let a = send(h) { $0.setMuted(id: idA, muted: true, reply: $1) }
+        h.advance(10)
+        XCTAssertEqual(a.codes, ["platformRefused"])
+        // Nothing waits any more: the same value asks CallKit again.
+        _ = send(h) { $0.setMuted(id: idA, muted: true, reply: $1) }
+        XCTAssertEqual(h.calls.actions.filter { $0 is CXSetMutedCallAction }.count, 2)
+    }
+
+    func testRequestsStillWaitingWhenTheCallEndsAnswerAlreadyEnded() {
+        let h = Harness()
+        _ = h.call { $0.reportIncoming(id: idA, extra: [:], reply: $1) }
+        h.calls.hold = true
+        let a = send(h) { $0.answer(id: idA, reply: $1) }
+        h.calls.hold = false
+        _ = h.call { $0.endCall(id: idA, cause: .remoteEnded, reply: $1) }
+        XCTAssertEqual(a.codes, ["alreadyEnded"])
+        h.advance(40)
+        XCTAssertEqual(a.codes, ["alreadyEnded"], "the watchdog went with the call")
+    }
+
+    // MARK: X-07 — push rule 1
+
+    func testAPushThatNeedsNoReportAndNamesNoCallReportsNothing() {
+        let h = Harness()
+        h.push.delegate = nil
+        XCTAssertTrue(pushNow(h, mustReport: false))
+        XCTAssertTrue(h.provider.reports.isEmpty, "no failed-call flash for a push nobody must see")
+        h.pushDelegate.decision = .reportAndFail
+        h.push.delegate = h.pushDelegate
+        XCTAssertTrue(pushNow(h, mustReport: false))
+        XCTAssertTrue(h.provider.reports.isEmpty)
+    }
+
+    func testRule1WithALiveCallCallKitNeverShowedReportsAFreshUuid() {
+        let h = Harness()
+        h.provider.reportError = { _ in TestError() }
+        _ = h.call { $0.reportIncoming(id: idA, extra: [:], reply: $1) }
+        h.provider.reportError = { _ in nil }
+        h.pushDelegate.decision = .reportAndFail
+        XCTAssertTrue(pushNow(h, mustReport: true))
+        XCTAssertEqual(h.provider.reports.count, 2)
+        XCTAssertNotEqual(h.provider.reports.last, UUID(uuidString: idA)!, "a V3 call's UUID is not reported again")
+        XCTAssertEqual(h.provider.ended.map(\.1), [.failed])
+        XCTAssertEqual(h.snapshots().first?["systemUi"] as? Bool, false, "the live call is untouched")
+    }
+
+    // MARK: X-08, label
+
+    func testReportConnectedOfAnUnansweredIncomingCallFails() {
+        let h = Harness()
+        _ = h.call { $0.reportIncoming(id: idA, extra: [:], reply: $1) }
+        let before = seq(h)
+        XCTAssertEqual(failure(h.call { $0.reportConnected(id: idA, reply: $1) }), "failed")
+        XCTAssertEqual(h.snapshots().first?["state"] as? String, "ringing")
+        XCTAssertEqual(seq(h), before)
+        _ = h.call { $0.answer(id: idA, reply: $1) }
+        XCTAssertTrue(succeeded(h.call { $0.reportConnected(id: idA, reply: $1) }))
+        XCTAssertEqual(h.snapshots().first?["state"] as? String, "active")
+    }
+
+    func testANewLabelBumpsSeqAndTheSameLabelDoesNot() {
+        let h = Harness()
+        _ = h.call { $0.reportIncoming(id: idA, extra: [:], reply: $1) }
+        let before = seq(h)
+        _ = h.call { $0.updateLabel(id: idA, label: "Bob", reply: $1) }
+        XCTAssertEqual(seq(h), before + 1)
+        _ = h.call { $0.updateLabel(id: idA, label: "Bob", reply: $1) }
+        XCTAssertEqual(seq(h), before + 1)
+        XCTAssertEqual(h.provider.labels, ["Bob"])
+    }
+
+    func testTheSameOutgoingIdTakesOnlyANewLabel() {
+        let h = Harness()
+        XCTAssertTrue(succeeded(h.call { $0.startOutgoing(id: idA, label: "Alice", reply: $1) }))
+        let before = seq(h)
+        XCTAssertTrue(succeeded(h.call { $0.startOutgoing(id: idA, label: "Alice B", reply: $1) }))
+        XCTAssertEqual(h.calls.actions.filter { $0 is CXStartCallAction }.count, 1)
+        XCTAssertEqual(h.provider.labels, ["Alice", "Alice B"])
+        XCTAssertEqual(seq(h), before + 1)
+    }
+
+    func testTheSameOutgoingIdWhileCallKitStartsItGetsTheFirstResult() {
+        let h = Harness()
+        h.calls.hold = true
+        let a = send(h) { $0.startOutgoing(id: idA, label: "Alice", reply: $1) }
+        let b = send(h) { $0.startOutgoing(id: idA, label: "Alice B", reply: $1) }
+        XCTAssertTrue(b.results.isEmpty)
+        h.queue.sync { h.calls.release() }
+        h.drain()
+        XCTAssertEqual(a.codes, ["ok"])
+        XCTAssertEqual(b.codes, ["ok"])
+        XCTAssertEqual(h.provider.labels, ["Alice B"], "the completion shows the latest label")
+    }
+}
+
+/// Adversarial checks of the design's 7th revision (dynamic review, 2026-12-18): CallKit requests whose
+/// watchdog fires before a late completion (X-05), mute values that cross refusals and timeouts (X-06), a
+/// provider reset with requests in flight, the audio pairing across two calls (X-02) and the push rules 1–3
+/// for every mustReport / systemUi (X-07). Each case asserts the documented behaviour (Docs/PROTOCOL.md §2,
+/// design §6.4): a failing case is a reproduced defect. Ids are generated per run.
+final class Review7DynamicTests: XCTestCase {
+    final class Replies {
+        var results: [Result<Any?, CallKitFailure>] = []
+        var codes: [String] { results.map { if case .failure(let f) = $0 { return f.code } else { return "ok" } } }
+    }
+
+    private let alreadyExists = NSError(domain: CXErrorDomainIncomingCall,
+                                        code: CXErrorCodeIncomingCallError.Code.callUUIDAlreadyExists.rawValue)
+
+    private func send(_ h: Harness, _ body: @escaping (ProviderController, @escaping Reply) -> Void) -> Replies {
+        let r = Replies()
+        h.run { c in body(c) { r.results.append($0) } }
+        return r
+    }
+
+    /// CallKit answers every held request now, in order.
+    private func release(_ h: Harness) {
+        h.queue.sync { h.calls.release() }
+        h.drain()
+    }
+
+    /// CallKit answers every held report now, in order.
+    private func releaseReports(_ h: Harness) {
+        h.queue.sync {
+            let held = h.provider.held
+            h.provider.held = []
+            held.forEach { $0() }
+        }
+        h.drain()
+    }
+
+    private func newId() -> String { UUID().uuidString.lowercased() }
+
+    private func endedCount(_ h: Harness, _ id: String) -> Int {
+        h.events.filter { $0["kind"] as? String == "ended" && $0["id"] as? String == id }.count
+    }
+
+    // MARK: X-05 — the watchdog, then the late completion
+
+    func testAReportOfTheSameIdAfterTheReportWatchdogDoesNotAnswerSuccess() {
+        let h = Harness()
+        let a = newId()
+        h.provider.hold = true
+        let first = send(h) { $0.reportIncoming(id: a, extra: [:], reply: $1) }
+        h.advance(10)
+        XCTAssertEqual(first.codes, ["platformRefused"])
+        // The other path reports the id again; CallKit has still shown nothing.
+        let again = send(h) { $0.reportIncoming(id: a, extra: [:], reply: $1) }
+        XCTAssertFalse(h.kinds().contains("shown"))
+        XCTAssertNotEqual(again.codes.first, "ok",
+                          "success for a call CallKit never showed, while the first report of the id got platformRefused")
+        releaseReports(h)
+        XCTAssertEqual(first.codes, ["platformRefused"])
+        XCTAssertLessThanOrEqual(again.codes.count, 1)
+    }
+
+    func testAnAnswerAfterTheAnswerWatchdogThenBothLatePerformsAnswerOnceEach() {
+        let h = Harness()
+        let a = newId()
+        _ = h.call { $0.reportIncoming(id: a, extra: [:], reply: $1) }
+        h.calls.hold = true
+        let first = send(h) { $0.answer(id: a, reply: $1) }
+        h.advance(10)
+        let second = send(h) { $0.answer(id: a, reply: $1) }
+        XCTAssertEqual(h.calls.actions.filter { $0 is CXAnswerCallAction }.count, 2)
+        release(h)
+        XCTAssertEqual(first.codes, ["platformRefused"])
+        XCTAssertEqual(second.codes, ["ok"])
+        XCTAssertEqual(h.kinds().filter { $0 == "answered" }.count, 1)
+        XCTAssertEqual(h.host.answered, 1)
+    }
+
+    func testAnEndWatchdogWithAnAnswerWaitingAnswersItAlreadyEnded() {
+        let h = Harness()
+        let a = newId()
+        _ = h.call { $0.reportIncoming(id: a, extra: [:], reply: $1) }
+        h.calls.hold = true
+        let end = send(h) { $0.endCall(id: a, cause: .declinedByUser, reply: $1) }
+        h.advance(5)
+        let answer = send(h) { $0.answer(id: a, reply: $1) }
+        h.advance(5)
+        XCTAssertEqual(end.codes, ["ok"])
+        XCTAssertEqual(answer.codes, ["alreadyEnded"])
+        release(h)
+        h.advance(10)
+        XCTAssertEqual(end.codes, ["ok"])
+        XCTAssertEqual(answer.codes, ["alreadyEnded"])
+        XCTAssertEqual(endedCount(h, a), 1)
+        XCTAssertEqual(h.events.last { $0["kind"] as? String == "ended" }?["cause"] as? String, "declinedByUser")
+        XCTAssertFalse(h.kinds().contains("answered"))
+    }
+
+    func testTwoEndsTheFirstHeldTheSecondReportedEndTheCallOnce() {
+        let h = Harness()
+        let a = newId()
+        _ = h.call { $0.reportIncoming(id: a, extra: [:], reply: $1) }
+        _ = h.call { $0.answer(id: a, reply: $1) }
+        h.calls.hold = true
+        let first = send(h) { $0.endCall(id: a, cause: .endedByUser, reply: $1) }
+        let second = send(h) { $0.endCall(id: a, cause: .remoteEnded, reply: $1) }
+        XCTAssertEqual(second.codes, ["ok"])
+        release(h)
+        h.advance(10)
+        XCTAssertEqual(first.codes, ["ok"])
+        XCTAssertEqual(endedCount(h, a), 1)
+        XCTAssertEqual(h.events.last { $0["kind"] as? String == "ended" }?["cause"] as? String, "remoteEnded")
+    }
+
+    // MARK: X-05 on the push paths — every PushKit push is completed
+
+    func testARule4PushReportCompletesOnceWhenCallKitAnswersAfterTheWatchdog() {
+        let h = Harness()
+        let a = newId()
+        h.provider.hold = true
+        h.pushDelegate.decision = .report(callId: a, extra: [:])
+        var completed = 0
+        h.run { _ in h.push.handle(payload: [:], mustReport: true) { completed += 1 } }
+        h.advance(10)
+        XCTAssertEqual(completed, 1)
+        releaseReports(h)
+        XCTAssertEqual(completed, 1)
+        XCTAssertEqual(h.kinds(), ["shown"], "a late success applies as usual")
+    }
+
+    func testARule1ReportAndEndCallKitNeverAnswersCompletesThePushAt10Seconds() {
+        let h = Harness()
+        h.push.delegate = nil
+        h.provider.hold = true
+        var completed = 0
+        h.run { _ in h.push.handle(payload: [:], mustReport: true) { completed += 1 } }
+        XCTAssertEqual(h.provider.reports.count, 1, "reported (I-9)")
+        h.advance(10)
+        XCTAssertEqual(completed, 1,
+                       "design §6.4: a reportNewIncomingCall with no completion in 10 s completes the PushKit path")
+        releaseReports(h)
+        XCTAssertEqual(completed, 1)
+    }
+
+    func testARule2ReportExistingCallKitNeverAnswersCompletesThePushAt10Seconds() {
+        let h = Harness()
+        let a = newId()
+        _ = h.call { $0.reportIncoming(id: a, extra: [:], reply: $1) }
+        let exists = alreadyExists
+        h.provider.reportError = { _ -> Error? in exists }
+        h.provider.hold = true
+        h.pushDelegate.decision = .report(callId: a, extra: [:])
+        var completed = 0
+        h.run { _ in h.push.handle(payload: [:], mustReport: true) { completed += 1 } }
+        XCTAssertEqual(h.provider.reports.count, 2, "the live UUID reported again (I-9)")
+        h.advance(10)
+        XCTAssertEqual(completed, 1,
+                       "design §6.4: a reportNewIncomingCall with no completion in 10 s completes the PushKit path")
+        releaseReports(h)
+        XCTAssertEqual(completed, 1)
+    }
+
+    // MARK: X-06 — mute values that cross refusals and timeouts
+
+    func testMuteValuesThatAllTimeOutThenPerformLateEndOnTheLastValue() {
+        let h = Harness()
+        let a = newId()
+        _ = h.call { $0.reportIncoming(id: a, extra: [:], reply: $1) }
+        _ = h.call { $0.answer(id: a, reply: $1) }
+        h.calls.hold = true
+        let m1 = send(h) { $0.setMuted(id: a, muted: true, reply: $1) }
+        let m2 = send(h) { $0.setMuted(id: a, muted: false, reply: $1) }
+        let m3 = send(h) { $0.setMuted(id: a, muted: true, reply: $1) }
+        let m4 = send(h) { $0.setMuted(id: a, muted: true, reply: $1) }
+        XCTAssertEqual(h.calls.actions.filter { $0 is CXSetMutedCallAction }.count, 3, "the fourth joins the third")
+        h.advance(10)
+        XCTAssertEqual([m1.codes, m2.codes, m3.codes, m4.codes], Array(repeating: ["platformRefused"], count: 4))
+        release(h)
+        XCTAssertEqual([m1.codes, m2.codes, m3.codes, m4.codes], Array(repeating: ["platformRefused"], count: 4),
+                       "one reply each")
+        let snap = h.snapshots().first!
+        XCTAssertEqual(snap["muted"] as? Bool, true, "CallKit performed true, false, true")
+        let last = h.events.last { $0["kind"] as? String == "muteChanged" }
+        XCTAssertEqual(last?["muted"] as? Bool, true)
+        XCTAssertEqual(last?["seq"] as? Int, snap["seq"] as? Int)
+    }
+
+    func testARefusedMuteBetweenTwoOthersTellsTheRealValueAndAnswersEachOnce() {
+        let h = Harness()
+        let a = newId()
+        _ = h.call { $0.reportIncoming(id: a, extra: [:], reply: $1) }
+        _ = h.call { $0.answer(id: a, reply: $1) }
+        h.calls.hold = true
+        let m1 = send(h) { $0.setMuted(id: a, muted: true, reply: $1) }
+        h.calls.error = TestError()
+        let m2 = send(h) { $0.setMuted(id: a, muted: false, reply: $1) }
+        h.calls.error = nil
+        let m3 = send(h) { $0.setMuted(id: a, muted: true, reply: $1) }
+        let before = h.events.count
+        release(h)
+        XCTAssertEqual(m1.codes, ["ok"])
+        XCTAssertEqual(m2.codes, ["platformRefused"])
+        XCTAssertEqual(m3.codes, ["ok"])
+        let mutes = h.events[before...].filter { $0["kind"] as? String == "muteChanged" }.map { $0["muted"] as? Bool }
+        XCTAssertEqual(mutes, [true, true, true], "perform, the refusal's real value, perform")
+        XCTAssertEqual(h.snapshots().first?["muted"] as? Bool, true)
+        h.advance(10)
+        XCTAssertEqual([m1.codes.count, m2.codes.count, m3.codes.count], [1, 1, 1])
+    }
+
+    // MARK: provider reset with requests in flight
+
+    func testAProviderResetWithRequestsInFlightAnswersEachOnce() {
+        let h = Harness()
+        let a = newId()
+        _ = h.call { $0.reportIncoming(id: a, extra: [:], reply: $1) }
+        h.calls.hold = true
+        let answer = send(h) { $0.answer(id: a, reply: $1) }
+        let mute = send(h) { $0.setMuted(id: a, muted: true, reply: $1) }
+        let end = send(h) { $0.endCall(id: a, cause: .endedByUser, reply: $1) }
+        h.run { $0.didReset() }
+        XCTAssertEqual(answer.codes, ["alreadyEnded"])
+        XCTAssertEqual(mute.codes, ["alreadyEnded"])
+        h.advance(10)
+        release(h)
+        h.advance(40)
+        XCTAssertEqual(answer.codes, ["alreadyEnded"])
+        XCTAssertEqual(mute.codes, ["alreadyEnded"])
+        XCTAssertEqual(end.codes.count, 1, "the end is answered once")
+        XCTAssertEqual(endedCount(h, a), 1)
+        XCTAssertEqual(h.events.first { $0["kind"] as? String == "ended" }?["cause"] as? String, "reset")
+        XCTAssertEqual(h.kinds().filter { $0 == "providerReset" }.count, 1)
+    }
+
+    func testAProviderResetWhileCallKitStartsACallAnswersTheStartOnce() {
+        let h = Harness()
+        let a = newId()
+        h.calls.hold = true
+        let start = send(h) { $0.startOutgoing(id: a, label: nil, reply: $1) }
+        h.run { $0.didReset() }
+        XCTAssertEqual(start.codes, ["alreadyEnded"])
+        release(h)
+        h.advance(10)
+        XCTAssertEqual(start.codes, ["alreadyEnded"])
+        XCTAssertEqual(endedCount(h, a), 1)
+        XCTAssertEqual(h.provider.ended.map(\.1), [.failed], "a start CallKit performed after the reset is ended")
+    }
+
+    // MARK: X-02 — a late didDeactivate after the next call's real didActivate
+
+    func testALateDeactivateAfterTheNextCallsActivateKeepsEveryHostStepPaired() {
+        let h = Harness()
+        let a = newId()
+        let b = newId()
+        _ = h.call { $0.reportIncoming(id: a, extra: [:], reply: $1) }
+        _ = h.call { $0.answer(id: a, reply: $1) }
+        h.run { $0.didActivate(AVAudioSession.sharedInstance()) }
+        _ = h.call { $0.endCall(id: a, cause: .remoteEnded, reply: $1) }
+        _ = h.call { $0.reportIncoming(id: b, extra: [:], reply: $1) }
+        _ = h.call { $0.answer(id: b, reply: $1) }
+        h.run { $0.didActivate(AVAudioSession.sharedInstance()) }
+        XCTAssertEqual(h.host.steps, ["activate", "deactivate", "activate"])
+        // A's didDeactivate, late: the shared session is off now.
+        h.run { $0.didDeactivate(AVAudioSession.sharedInstance()) }
+        XCTAssertEqual(h.kinds().last, "audioDeactivated")
+        h.advance(2)
+        XCTAssertEqual(h.host.steps.last, "enable", "B waits for its session again")
+        _ = h.call { $0.endCall(id: b, cause: .remoteEnded, reply: $1) }
+        let steps = h.host.steps
+        XCTAssertEqual(steps.filter { $0 == "activate" }.count, steps.filter { $0 == "deactivate" }.count)
+        XCTAssertEqual(steps.filter { $0 == "enable" }.count, steps.filter { $0 == "disable" }.count)
+    }
+
+    // MARK: X-07 — push rules 1 and 3 for every mustReport and systemUi
+
+    func testPushRules1And3ForEveryMustReportAndSystemUi() {
+        for rule in [1, 3] {
+            for mustReport in [true, false] {
+                for systemUi in [true, false] {
+                    let label = "rule \(rule) mustReport \(mustReport) systemUi \(systemUi)"
+                    let h = Harness()
+                    let live = newId()
+                    let liveUUID = UUID(uuidString: live)!
+                    if !systemUi { h.provider.reportError = { _ in TestError() } }
+                    _ = h.call { $0.reportIncoming(id: live, extra: [:], reply: $1) }
+                    // Real CallKit answers a UUID it still shows with callUUIDAlreadyExists.
+                    let exists = alreadyExists
+                    h.provider.reportError = { uuid -> Error? in uuid == liveUUID ? exists : nil }
+                    h.pushDelegate.decision = rule == 1 ? .reportAndFail : .report(callId: newId(), extra: [:])
+                    let reports = h.provider.reports.count
+                    let events = h.events.count
+                    var completions = 0
+                    h.run { _ in h.push.handle(payload: [:], mustReport: mustReport) { completions += 1 } }
+                    XCTAssertEqual(completions, 1, label)
+                    let reported = Array(h.provider.reports[reports...])
+                    if !mustReport {
+                        XCTAssertTrue(reported.isEmpty, label)
+                    } else if systemUi {
+                        XCTAssertEqual(reported, [liveUUID], label)
+                        XCTAssertTrue(h.provider.ended.isEmpty, label)
+                    } else {
+                        XCTAssertEqual(reported.count, 1, label)
+                        XCTAssertNotEqual(reported.first, liveUUID, label)
+                        XCTAssertEqual(h.provider.ended.map(\.1), [.failed], label)
+                    }
+                    XCTAssertEqual(h.events.count, events, "no event: " + label)
+                    XCTAssertEqual(h.snapshots().first?["id"] as? String, live, label)
+                    XCTAssertEqual(h.snapshots().first?["state"] as? String, "ringing", label)
+                }
+            }
+        }
     }
 }

@@ -6,7 +6,7 @@
 // @author      Kennt Kim
 // @company     Calida Lab
 // @created     2026-12-18
-// @lastUpdated 2026-12-18
+// @lastUpdated 2026-12-18 (design 7th: label / extra out of the limits and malformed arguments are invalidArgument)
 //
 // @functions
 //  - NativeCallKitPlugin.register(with:): channels for one engine
@@ -114,14 +114,14 @@ public final class NativeCallKitPlugin: NSObject, FlutterPlugin, FlutterStreamHa
         switch call.method {
         case "reportIncoming":
             guard let extra = Self.stringMap(args["extra"]), CallIds.isValidExtra(extra) else {
-                reply(.failure(.invalidId))
+                reply(.failure(.invalidArgument))
                 return
             }
             core.queue.async { c.reportIncoming(id: id, extra: extra, reply: reply.callAsFunction) }
         case "startOutgoing":
             let label = args["label"] as? String
             if let label, !CallIds.isValidLabel(label) {
-                reply(.failure(.invalidId))
+                reply(.failure(.invalidArgument))
                 return
             }
             core.queue.async { c.startOutgoing(id: id, label: label, reply: reply.callAsFunction) }
@@ -131,7 +131,7 @@ public final class NativeCallKitPlugin: NSObject, FlutterPlugin, FlutterStreamHa
             core.queue.async { c.reportConnected(id: id, reply: reply.callAsFunction) }
         case "updateLabel":
             guard let label = args["label"] as? String, CallIds.isValidLabel(label) else {
-                reply(.failure(.invalidId))
+                reply(.failure(.invalidArgument))
                 return
             }
             core.queue.async { c.updateLabel(id: id, label: label, reply: reply.callAsFunction) }
@@ -139,31 +139,31 @@ public final class NativeCallKitPlugin: NSObject, FlutterPlugin, FlutterStreamHa
             core.queue.async { c.answer(id: id, reply: reply.callAsFunction) }
         case "setMuted":
             guard let muted = args["muted"] as? Bool else {
-                reply(.failure(.invalidId))
+                reply(.failure(.invalidArgument))
                 return
             }
             core.queue.async { c.setMuted(id: id, muted: muted, reply: reply.callAsFunction) }
         case "setSpeaker":
             guard let on = args["on"] as? Bool else {
-                reply(.failure(.invalidId))
+                reply(.failure(.invalidArgument))
                 return
             }
             core.queue.async { c.setSpeaker(id: id, on: on, reply: reply.callAsFunction) }
         case "endCall":
             guard let raw = args["cause"] as? String, let cause = EndCause(rawValue: raw) else {
-                reply(.failure(.invalidId))
+                reply(.failure(.invalidArgument))
                 return
             }
             core.queue.async { c.endCall(id: id, cause: cause, reply: reply.callAsFunction) }
         case "acknowledge":
             guard let raw = args["kind"] as? String, let kind = AckKind(rawValue: raw) else {
-                reply(.failure(.invalidId))
+                reply(.failure(.invalidArgument))
                 return
             }
             core.queue.async { c.acknowledge(id: id, kind: kind, reply: reply.callAsFunction) }
         case "playTone":
             guard let raw = args["tone"] as? String, let tone = CallTone(rawValue: raw) else {
-                reply(.failure(.invalidId))
+                reply(.failure(.invalidArgument))
                 return
             }
             core.queue.async { c.playTone(id: id, tone: tone, reply: reply.callAsFunction) }

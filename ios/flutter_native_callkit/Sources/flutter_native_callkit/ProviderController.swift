@@ -7,8 +7,10 @@
 // @author      Kennt Kim
 // @company     Calida Lab
 // @created     2026-12-18
-// @lastUpdated 2026-12-18 (second review: the hub keeps a call's events while it has a record or a tombstone;
-//              a timed-out action of a handled call is not queued)
+// @lastUpdated 2026-12-18 (design 7th: one CallSession per call; a 10 s watchdog answers every CallKit request;
+//              a mute already asked for joins that request; the pairing rule lives in AudioPairing and a
+//              didDeactivate re-arms the fallback of a live call; reportConnected needs an answer; a label
+//              change bumps seq; the same outgoing id takes only a new label)
 //
 // @functions
 //  - ProviderController.reportIncoming / startOutgoing / reportConnecting / reportConnected / updateLabel /
@@ -20,6 +22,7 @@
 //  - ProviderController.reportExisting(_:done:): report a live UUID again to meet the PushKit obligation
 //  - ProviderDelegateAdapter: CXProviderDelegate → ProviderController
 //  - CallKitFailure / Reply: the method-channel error codes and the single reply
+//  - PendingRequest / CallSession: one CallKit request and its replies; the plumbing of one call (design §7.7)
 //
 
 import AVFoundation
@@ -31,7 +34,8 @@ struct CallKitFailure: Error, Equatable {
     let code: String
     let message: String
 
-    static let invalidId = CallKitFailure(code: "invalidId", message: "invalid argument")
+    static let invalidId = CallKitFailure(code: "invalidId", message: "invalid id")
+    static let invalidArgument = CallKitFailure(code: "invalidArgument", message: "invalid argument")
     static let busy = CallKitFailure(code: "busy", message: "another call is alive")
     static let alreadyEnded = CallKitFailure(code: "alreadyEnded", message: "the call has ended")
     static let unknownCall = CallKitFailure(code: "unknownCall", message: "no such call")
@@ -42,14 +46,53 @@ struct CallKitFailure: Error, Equatable {
 
 typealias Reply = (Result<Any?, CallKitFailure>) -> Void
 
-/// Which call the audio session was handed to (design §6.3 pairing rule). Kept
-/// apart from the record: CallKit deactivates the session after the call ended.
-private struct AudioLink {
-    let id: String
-    /// The host got .activate.
-    var activated: Bool
-    /// The host got .enableWithoutActivation.
-    var enabledOnly: Bool
+/// One CallKit request and the replies waiting for it, answered once: by the
+/// completion, by the 10 s watchdog, or when the call ends (design §6.4, §7.7).
+private final class PendingRequest {
+    private var replies: [Reply] = []
+    private(set) var settled = false
+    var watchdog: Cancellable?
+
+    init(_ reply: @escaping Reply) {
+        replies = [reply]
+    }
+
+    func join(_ reply: @escaping Reply) {
+        replies.append(reply)
+    }
+
+    /// Answers every waiting reply; false when already answered.
+    @discardableResult
+    func settle(_ result: Result<Any?, CallKitFailure>) -> Bool {
+        guard !settled else { return false }
+        settled = true
+        watchdog?.cancel()
+        watchdog = nil
+        let waiting = replies
+        replies = []
+        waiting.forEach { $0(result) }
+        return true
+    }
+}
+
+/// The plumbing of one call's requests in flight (design §7.7): not call state
+/// (that is the store's), made with the record and dropped in one place when
+/// the call ends.
+private final class CallSession {
+    var ringTimer: Cancellable?
+    var fallbackTimer: Cancellable?
+    /// The first report or start, still waiting for CallKit.
+    var add: PendingRequest?
+    var answer: PendingRequest?
+    /// The mute value asked of CallKit and not yet answered (I-13, X-06).
+    var mute: (value: Bool, request: PendingRequest)?
+
+    func cancelTimers() {
+        ringTimer?.cancel()
+        ringTimer = nil
+        fallbackTimer?.cancel()
+        fallbackTimer = nil
+    }
 }
 
 protocol TonePort: AnyObject {
@@ -61,6 +104,9 @@ final class ProviderController {
     /// Seconds without didActivate after an answer or start before audio is
     /// enabled anyway (design §6.3).
     static let activationFallback: TimeInterval = 2
+    /// Seconds a CallKit request may go unanswered before its reply goes
+    /// first (design §6.4, X-05).
+    static let requestTimeout: TimeInterval = 10
 
     let queue: DispatchQueue
     let config: NativeCallKitConfiguration
@@ -76,13 +122,10 @@ final class ProviderController {
     private let scheduler: SchedulerPort
     private let tones: TonePort
     private let now: () -> Date
-    private var ringTimers: [String: Cancellable] = [:]
-    private var fallbackTimers: [String: Cancellable] = [:]
-    private var audioLink: AudioLink?
-    /// Replies of answer calls made while one is on its way to CallKit.
-    private var answerWaiters: [String: [Reply]] = [:]
-    /// Replies of reports of an id whose first report CallKit has not answered.
-    private var reportWaiters: [String: [Reply]] = [:]
+    private var sessions: [String: CallSession] = [:]
+    private lazy var pairing = AudioPairing(session: { [audio] in audio.session }) { [weak self] step, id in
+        self?.host?.nativeCallKitAudio(step, callId: id)
+    }
     private var playingTone: CallTone?
     /// Diagnostics: how often didActivate did not come in time.
     private(set) var fallbackCount = 0
@@ -115,9 +158,10 @@ final class ProviderController {
             if store.live(id)?.direction != .incoming {
                 // The id is a live outgoing call: not this incoming call.
                 reply(.failure(.busy))
-            } else if reportWaiters[id] != nil {
-                // CallKit has not answered the first report yet: same result for both.
-                reportWaiters[id]?.append(reply)
+            } else if let add = sessions[id]?.add {
+                // CallKit has not answered the first report yet: same result for
+                // both; after the watchdog, the same refusal until CallKit answers.
+                if add.settled { reply(.failure(.platformRefused)) } else { add.join(reply) }
             } else {
                 reply(.success(nil))
             }
@@ -135,7 +179,19 @@ final class ProviderController {
         check()
         switch store.admit(id: id) {
         case .sameLive:
-            reply(store.live(id)?.direction == .outgoing ? .success(nil) : .failure(.busy))
+            guard let live = store.live(id), live.direction == .outgoing else {
+                reply(.failure(.busy))
+                return
+            }
+            // Same id again: only a new label (Docs/PROTOCOL.md §3).
+            let add = sessions[id]?.add
+            if let label, label != live.label {
+                live.label = label
+                live.bump()
+                // While CallKit starts it, the completion shows the record's label.
+                if live.systemUi && add == nil { provider.reportLabel(live.uuid, label: label) }
+            }
+            if let add { add.join(reply) } else { reply(.success(nil)) }
             return
         case .alreadyEnded:
             reply(.failure(.alreadyEnded))
@@ -152,28 +208,40 @@ final class ProviderController {
             return
         }
         let r = CallRecord(id: id, uuid: uuid, direction: .outgoing, phase: .dialing, systemUi: true,
-                           extra: [:], label: label, now: now())
-        store.insert(r)
+                           extra: [:], label: label)
+        let add = open(r, reply: reply)
         Log.info("start \(r.tag)")
+        add.watchdog = scheduler.after(Self.requestTimeout) { [weak self] in
+            // D-17: the app folds a call CallKit never started; CallKit is told too.
+            guard let self, add.settle(.failure(.failed("CallKit did not answer the start"))) else { return }
+            Log.error("start \(r.tag) timed out")
+            guard let cur = self.store.live(id), cur === r else { return }
+            self.provider.reportEnded(uuid, reason: .failed)
+            self.finish(r, cause: .failed)
+        }
         let action = CXStartCallAction(call: uuid, handle: CXHandle(type: .generic, value: config.anonymousLabel))
         action.isVideo = false
         callController.request(action) { [weak self] error in
             guard let self else { return }
             self.queue.async {
                 guard let cur = self.store.live(id), cur === r else {
-                    reply(.failure(.alreadyEnded))
+                    // Ended meanwhile (the watchdog's end included): a start
+                    // CallKit performed after all has no call left here.
+                    if error == nil { self.provider.reportEnded(uuid, reason: .failed) }
+                    add.settle(.failure(.alreadyEnded))
                     return
                 }
+                if self.sessions[id]?.add === add { self.sessions[id]?.add = nil }
                 if let error {
                     // D-17: no call without CallKit; the app folds the call.
                     Log.error("start \(r.tag) refused: \(CallKitErrors.describe(error))")
-                    self.cancelTimers(id)
+                    self.sessions.removeValue(forKey: id)?.cancelTimers()
                     self.store.remove(id)
-                    reply(.failure(.failed("CallKit refused the start")))
+                    add.settle(.failure(.failed("CallKit refused the start")))
                     return
                 }
-                self.provider.reportLabel(uuid, label: label ?? self.config.anonymousLabel)
-                reply(.success(nil))
+                self.provider.reportLabel(uuid, label: r.label ?? self.config.anonymousLabel)
+                add.settle(.success(nil))
             }
         }
     }
@@ -192,6 +260,11 @@ final class ProviderController {
     func reportConnected(id: String, reply: @escaping Reply) {
         check()
         guard let r = liveOrFail(id, reply) else { return }
+        // States run in order: an incoming call is active only after its answer (Docs/PROTOCOL.md §3).
+        if r.direction == .incoming && !r.answered {
+            reply(.failure(.failed("not answered")))
+            return
+        }
         if r.phase != .active {
             r.phase = .active
             r.bump()
@@ -204,8 +277,11 @@ final class ProviderController {
     func updateLabel(id: String, label: String, reply: @escaping Reply) {
         check()
         guard let r = liveOrFail(id, reply) else { return }
-        r.label = label
-        if r.systemUi { provider.reportLabel(r.uuid, label: label) }
+        if label != r.label {
+            r.label = label
+            r.bump()
+            if r.systemUi { provider.reportLabel(r.uuid, label: label) }
+        }
         reply(.success(nil))
     }
 
@@ -224,23 +300,31 @@ final class ProviderController {
             reply(answerWithoutCallKit(r) ? .success(nil) : .failure(.failed("audio session refused")))
             return
         }
-        if answerWaiters[r.id] != nil {
-            // An answer is on its way: one CallKit request, every caller gets its result.
-            answerWaiters[r.id]?.append(reply)
+        guard let s = sessions[r.id] else {
+            reply(.failure(.alreadyEnded))
             return
         }
-        answerWaiters[r.id] = [reply]
+        if let pending = s.answer {
+            // An answer is on its way: one CallKit request, every caller gets its result.
+            pending.join(reply)
+            return
+        }
+        let request = PendingRequest(reply)
+        s.answer = request
+        request.watchdog = scheduler.after(Self.requestTimeout) {
+            // A later perform still answers the call as usual (design §6.4).
+            if s.answer === request { s.answer = nil }
+            if request.settle(.failure(.platformRefused)) { Log.error("answer \(r.tag) timed out") }
+        }
         callController.request(CXAnswerCallAction(call: r.uuid)) { [weak self] error in
             self?.queue.async {
-                guard let self else { return }
-                let result: Result<Any?, CallKitFailure>
+                if s.answer === request { s.answer = nil }
                 if let error {
                     Log.error("answer \(r.tag) refused: \(CallKitErrors.describe(error))")
-                    result = .failure(.platformRefused)
+                    request.settle(.failure(.platformRefused))
                 } else {
-                    result = .success(nil)
+                    request.settle(.success(nil))
                 }
-                self.answerWaiters.removeValue(forKey: r.id)?.forEach { $0(result) }
             }
         }
     }
@@ -248,27 +332,50 @@ final class ProviderController {
     func setMuted(id: String, muted: Bool, reply: @escaping Reply) {
         check()
         guard let r = liveOrFail(id, reply) else { return }
-        // Compared with the value already asked for, so mute then unmute in one
-        // tick ends unmuted (the actions run in order).
-        if (r.requestedMute ?? r.muted) == muted || !r.systemUi {
-            // Unchanged: one event with the current value (design §5). No
-            // CallKit UI: the record is the mute.
+        guard r.systemUi, let s = sessions[r.id] else {
+            // No CallKit UI: the record is the mute.
             r.muted = muted
             r.bump()
             hub.post(CallEventWire.muteChanged(r), id: r.id, now: now())
             reply(.success(nil))
             return
         }
-        r.requestedMute = muted
+        if let pending = s.mute, pending.value == muted {
+            // The same value is already on its way: its result, and the record
+            // waits for CallKit's perform (X-06, I-13).
+            pending.request.join(reply)
+            return
+        }
+        if s.mute == nil && r.muted == muted {
+            // Unchanged: one event with the current value (design §5).
+            r.bump()
+            hub.post(CallEventWire.muteChanged(r), id: r.id, now: now())
+            reply(.success(nil))
+            return
+        }
+        // A new value — also one that differs from a request still on its way:
+        // the actions run in order, so mute then unmute ends unmuted.
+        let request = PendingRequest(reply)
+        s.mute = (muted, request)
+        let refused = { [weak self] (why: String) in
+            guard let self else { return }
+            if s.mute?.request === request { s.mute = nil }
+            guard request.settle(.failure(.platformRefused)) else { return }
+            Log.error("mute \(r.tag) \(why)")
+            // The app shows the value the call really has (design §6.4).
+            guard let cur = self.store.live(r.id), cur === r else { return }
+            r.bump()
+            self.hub.post(CallEventWire.muteChanged(r), id: r.id, now: self.now())
+        }
+        request.watchdog = scheduler.after(Self.requestTimeout) { refused("timed out") }
         callController.request(CXSetMutedCallAction(call: r.uuid, muted: muted)) { [weak self] error in
             self?.queue.async {
-                if r.requestedMute == muted { r.requestedMute = nil }
                 if let error {
-                    Log.error("mute \(r.tag) refused: \(CallKitErrors.describe(error))")
-                    reply(.failure(.platformRefused))
-                } else {
-                    reply(.success(nil))
+                    refused("refused: \(CallKitErrors.describe(error))")
+                    return
                 }
+                if s.mute?.request === request { s.mute = nil }
+                request.settle(.success(nil))
             }
         }
     }
@@ -318,16 +425,26 @@ final class ProviderController {
             return
         }
         r.pendingEndCause = cause
-        callController.request(CXEndCallAction(call: r.uuid)) { [weak self] error in
+        let request = PendingRequest(reply)
+        // No answer from CallKit, or an error: the call ends here (design §6.4).
+        let endHere = { [weak self] (why: String) in
             guard let self else { return }
-            self.queue.async {
-                if let error, let cur = self.store.live(id), cur === r {
-                    // CallKit no longer knows the call: end it here.
-                    Log.error("end \(r.tag) request failed: \(CallKitErrors.describe(error))")
-                    self.provider.reportEnded(r.uuid, reason: .failed)
-                    self.finish(r, cause: cause)
+            if let cur = self.store.live(id), cur === r {
+                Log.error("end \(r.tag) \(why)")
+                self.provider.reportEnded(r.uuid, reason: .failed)
+                self.finish(r, cause: cause)
+            }
+            request.settle(.success(nil))
+        }
+        request.watchdog = scheduler.after(Self.requestTimeout) { endHere("timed out") }
+        callController.request(CXEndCallAction(call: r.uuid)) { [weak self] error in
+            self?.queue.async {
+                if request.settled { return }
+                if let error {
+                    endHere("request failed: \(CallKitErrors.describe(error))")
+                } else {
+                    request.settle(.success(nil))
                 }
-                reply(.success(nil))
             }
         }
     }
@@ -404,30 +521,20 @@ final class ProviderController {
 
     func didActivate(_ session: AVAudioSession) {
         check()
-        guard let r = store.liveRecords.first(where: { $0.systemUi && ($0.answered || $0.direction == .outgoing) }) else {
+        guard let r = store.liveRecords.first(where: needsAudio) else {
             Log.info("didActivate with no call")
             return
         }
-        fallbackTimers.removeValue(forKey: r.id)?.cancel()
+        if let s = sessions[r.id] {
+            s.fallbackTimer?.cancel()
+            s.fallbackTimer = nil
+        }
         r.audioActive = true
         r.bump()
         hub.post(CallEventWire.audioActivated(r), id: r.id, now: now())
-        if var link = audioLink, link.id == r.id {
-            if !link.activated {
-                // Late didActivate after the fallback (design §6.3).
-                link.activated = true
-                audioLink = link
-                host?.nativeCallKitAudio(.activate(session), callId: r.id)
-                Log.info("didActivate late \(r.tag)")
-            }
-        } else {
-            // A link of another call that never got its pair is closed first:
-            // every step the host got is undone exactly once (design §6.3).
-            if let stale = audioLink { closeLink(stale) }
-            audioLink = AudioLink(id: r.id, activated: true, enabledOnly: false)
-            host?.nativeCallKitAudio(.activate(session), callId: r.id)
-            Log.info("didActivate \(r.tag)")
-        }
+        // Another call's link still open is closed first; a late didActivate
+        // after the fallback is paired too (design §6.3).
+        if pairing.activated(id: r.id, session: session) { Log.info("didActivate \(r.tag)") }
         if let route = audio.currentRoute(), route != r.route {
             r.route = route
             r.bump()
@@ -436,19 +543,20 @@ final class ProviderController {
         startToneIfReady(r)
     }
 
+    /// The shared session is off (it names no call): the open link closes. A
+    /// call that had only the fallback's enable gets no event, and a live call
+    /// that needs audio waits for its session again (design §6.3, X-02).
     func didDeactivate(_ session: AVAudioSession) {
         check()
-        stopTone()
-        if let link = audioLink {
-            audioLink = nil
-            closeLink(link, session: session)
-            if let r = store.live(link.id) {
-                r.audioActive = false
-                r.bump()
-                hub.post(CallEventWire.audioDeactivated(r), id: r.id, now: now())
-            }
-        }
         Log.info("didDeactivate")
+        guard let id = pairing.sessionDeactivated(session: session), let r = store.live(id) else { return }
+        if r.audioActive {
+            stopTone()
+            r.audioActive = false
+            r.bump()
+            hub.post(CallEventWire.audioDeactivated(r), id: r.id, now: now())
+        }
+        if needsAudio(r) { scheduleFallback(r) }
     }
 
     func routeDidChange() {
@@ -464,10 +572,7 @@ final class ProviderController {
         let live = store.liveRecords
         Log.error("provider reset, calls \(live.count)")
         for r in live { finish(r, cause: .reset) }
-        if let link = audioLink {
-            audioLink = nil
-            closeLink(link)
-        }
+        pairing.closeAll()
         hub.post(CallEventWire.providerReset(count: live.count), id: nil, now: now())
         // The id-less event also leaves the queue after 35 s.
         scheduleExpiry()
@@ -493,11 +598,12 @@ final class ProviderController {
     func reportAndEnd(reason: CXCallEndedReason, done: @escaping () -> Void) {
         check()
         let uuid = UUID()
+        let complete = pushCompletion(done)
         provider.reportNewIncomingCall(uuid, label: config.anonymousLabel) { [weak self] error in
-            guard let self else { done(); return }
+            guard let self else { complete(); return }
             self.queue.async {
                 if error == nil { self.provider.reportEnded(uuid, reason: reason) }
-                done()
+                complete()
             }
         }
     }
@@ -507,6 +613,7 @@ final class ProviderController {
     /// one ended meanwhile), that call is ended at once, without an event.
     func reportExisting(_ r: CallRecord, done: @escaping () -> Void) {
         check()
+        let done = pushCompletion(done)
         provider.reportNewIncomingCall(r.uuid, label: config.anonymousLabel) { [weak self] error in
             guard let self else { done(); return }
             self.queue.async {
@@ -523,19 +630,35 @@ final class ProviderController {
 
     // MARK: - Internals
 
+    /// A PushKit completion that runs once: when CallKit answered the report, or
+    /// after the 10 s watchdog (design §6.4); a late answer still does its state.
+    private func pushCompletion(_ done: @escaping () -> Void) -> () -> Void {
+        let request = PendingRequest { _ in done() }
+        request.watchdog = scheduler.after(Self.requestTimeout) {
+            if request.settle(.success(nil)) { Log.error("push report timed out") }
+        }
+        return { request.settle(.success(nil)) }
+    }
+
     private func newIncoming(id: String, extra: [String: String], fromPush: Bool, done reply: @escaping Reply) {
         guard let uuid = UUID(uuidString: id) else {
             reply(.failure(.invalidId))
             return
         }
-        reportWaiters[id] = []
-        let done: Reply = { [weak self] result in
-            reply(result)
-            self?.reportWaiters.removeValue(forKey: id)?.forEach { $0(result) }
-        }
         let r = CallRecord(id: id, uuid: uuid, direction: .incoming, phase: .ringing, systemUi: true,
-                           extra: extra, label: nil, now: now())
-        store.insert(r)
+                           extra: extra, label: nil)
+        let add = open(r, reply: reply)
+        // The record stays: a late result applies as usual, none at all ends it
+        // at the ring time (design §6.4). A push's completion goes now.
+        add.watchdog = scheduler.after(Self.requestTimeout) {
+            // Kept in the session until CallKit answers: a report of the same id
+            // meanwhile gets the same refusal, not a success nothing showed.
+            if add.settle(.failure(.platformRefused)) { Log.error("report \(r.tag) timed out") }
+        }
+        let done: Reply = { [weak self] result in
+            if self?.sessions[id]?.add === add { self?.sessions[id]?.add = nil }
+            add.settle(result)
+        }
         startRingTimer(r)
         Log.info("report \(r.tag)")
         let started = now()
@@ -553,6 +676,8 @@ final class ProviderController {
                     Log.error("report \(r.tag) refused (\(ms) ms): \(CallKitErrors.describe(error))")
                     // CallKit never showed it, whatever happens next.
                     r.systemUi = false
+                    // Answered before an end below would answer alreadyEnded.
+                    done(.failure(.platformRefused))
                     switch CallKitErrors.refusal(error) {
                     case .filtered:
                         // Focus or the block list: the user is not to be disturbed,
@@ -568,7 +693,6 @@ final class ProviderController {
                         // V3 (design §5): the record stays, with no system UI.
                         r.bump()
                     }
-                    done(.failure(.platformRefused))
                     return
                 }
                 Log.info("shown \(r.tag) (\(ms) ms)")
@@ -585,11 +709,29 @@ final class ProviderController {
         return nil
     }
 
+    /// Inserts a new record with its session; [reply] waits for CallKit's add.
+    private func open(_ r: CallRecord, reply: @escaping Reply) -> PendingRequest {
+        store.insert(r)
+        let s = CallSession()
+        let add = PendingRequest(reply)
+        s.add = add
+        sessions[r.id] = s
+        return add
+    }
+
+    /// A call whose audio comes from CallKit: answered, or outgoing.
+    private func needsAudio(_ r: CallRecord) -> Bool {
+        r.systemUi && (r.answered || r.direction == .outgoing)
+    }
+
     private func markAnswered(_ r: CallRecord) {
         r.answered = true
         r.phase = .connecting
         r.pendingAcks.insert(.answered)
-        ringTimers.removeValue(forKey: r.id)?.cancel()
+        if let s = sessions[r.id] {
+            s.ringTimer?.cancel()
+            s.ringTimer = nil
+        }
         r.bump()
         hub.post(CallEventWire.answered(r), id: r.id, now: now())
         host?.nativeCallKitDidAnswer(callId: r.id)
@@ -614,21 +756,10 @@ final class ProviderController {
         r.audioActive = true
         r.bump()
         hub.post(CallEventWire.audioActivated(r), id: r.id, now: now())
-        audioLink = AudioLink(id: r.id, activated: true, enabledOnly: false)
-        host?.nativeCallKitAudio(.activate(audio.session), callId: r.id)
+        pairing.activated(id: r.id, session: audio.session)
         if let route = audio.currentRoute() { r.route = route }
         startToneIfReady(r)
         return true
-    }
-
-    /// Undoes the step the host got for [link]: deactivate after activate,
-    /// disable after an enable without activation (design §6.3).
-    private func closeLink(_ link: AudioLink, session: AVAudioSession? = nil) {
-        if link.activated {
-            host?.nativeCallKitAudio(.deactivate(session ?? audio.session), callId: link.id)
-        } else if link.enabledOnly {
-            host?.nativeCallKitAudio(.disableWithoutDeactivation, callId: link.id)
-        }
     }
 
     private func configureAudio(_ tag: String) {
@@ -640,25 +771,25 @@ final class ProviderController {
     }
 
     private func scheduleFallback(_ r: CallRecord) {
-        fallbackTimers[r.id]?.cancel()
-        fallbackTimers[r.id] = scheduler.after(Self.activationFallback) { [weak self] in
+        guard let s = sessions[r.id] else { return }
+        s.fallbackTimer?.cancel()
+        s.fallbackTimer = scheduler.after(Self.activationFallback) { [weak self] in
             guard let self, let cur = self.store.live(r.id), cur === r else { return }
-            self.fallbackTimers[r.id] = nil
-            guard !r.audioActive, self.audioLink?.id != r.id else { return }
+            s.fallbackTimer = nil
+            guard !r.audioActive, !self.pairing.isLinked(r.id) else { return }
             // Another call's link still open (its didDeactivate not yet here) is
             // closed first, never overwritten (design §6.3).
-            if let stale = self.audioLink { self.closeLink(stale) }
             self.fallbackCount += 1
-            self.audioLink = AudioLink(id: r.id, activated: false, enabledOnly: true)
-            self.host?.nativeCallKitAudio(.enableWithoutActivation, callId: r.id)
+            self.pairing.enabledWithoutActivation(id: r.id)
             Log.error("didActivate missing after 2 s \(r.tag), audio enabled (count \(self.fallbackCount))")
         }
     }
 
     private func startRingTimer(_ r: CallRecord) {
-        ringTimers[r.id] = scheduler.after(config.ringSeconds) { [weak self] in
+        guard let s = sessions[r.id] else { return }
+        s.ringTimer = scheduler.after(config.ringSeconds) { [weak self] in
             guard let self, let cur = self.store.live(r.id), cur === r else { return }
-            self.ringTimers[r.id] = nil
+            s.ringTimer = nil
             guard !r.answered else { return }
             Log.info("unanswered \(r.tag)")
             if r.systemUi { self.provider.reportEnded(r.uuid, reason: .unanswered) }
@@ -666,28 +797,24 @@ final class ProviderController {
         }
     }
 
-    private func cancelTimers(_ id: String) {
-        ringTimers.removeValue(forKey: id)?.cancel()
-        fallbackTimers.removeValue(forKey: id)?.cancel()
-    }
-
+    /// Ends a live record once (I-10); its session goes with it.
     private func finish(_ r: CallRecord, cause: EndCause) {
-        cancelTimers(r.id)
+        guard let cur = store.live(r.id), cur === r else { return }
+        if let s = sessions.removeValue(forKey: r.id) {
+            s.cancelTimers()
+            // Requests still waiting for CallKit: the call is over.
+            s.add?.settle(.failure(.alreadyEnded))
+            s.answer?.settle(.failure(.alreadyEnded))
+            s.mute?.request.settle(.failure(.alreadyEnded))
+        }
         if r.tone != nil {
             r.tone = nil
             stopTone()
         }
-        if let link = audioLink, link.id == r.id, !link.activated {
-            // Enabled without CallKit's activation: no didDeactivate will come
-            // for a session CallKit never activated (design §6.3).
-            audioLink = nil
-            closeLink(link)
-        }
+        // An enable CallKit never activated, or the plugin's own session: no
+        // didDeactivate will come for it (design §6.3).
+        pairing.callEnded(id: r.id, ownsSession: r.ownsSession)
         if r.ownsSession {
-            if let link = audioLink, link.id == r.id {
-                audioLink = nil
-                closeLink(link)
-            }
             do {
                 try audio.setActive(false)
             } catch {

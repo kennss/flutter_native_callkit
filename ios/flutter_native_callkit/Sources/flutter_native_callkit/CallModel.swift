@@ -5,7 +5,7 @@
 // @author      Kennt Kim
 // @company     Calida Lab
 // @created     2026-12-18
-// @lastUpdated 2026-12-18
+// @lastUpdated 2026-12-18 (design 7th: no creation time; the pending mute request is the call session's)
 //
 // @functions
 //  - CallDirection / CallPhase / EndCause / AckKind / AudioRoute / CallTone: wire enums (raw value = wire string)
@@ -73,7 +73,6 @@ final class CallRecord {
     let uuid: UUID
     let direction: CallDirection
     let tag: String
-    let createdAt: Date
     var phase: CallPhase
     /// False only for an incoming call CallKit refused to show (design §5).
     var systemUi: Bool
@@ -88,15 +87,13 @@ final class CallRecord {
     var pendingAcks = Set<AckKind>()
     /// The cause the app gave for an end it asked CallKit to perform.
     var pendingEndCause: EndCause?
-    /// The mute value asked of CallKit and not yet answered (I-13).
-    var requestedMute: Bool?
     /// The plugin opened the audio session itself (systemUi == false).
     var ownsSession = false
     /// A tone asked for; plays once the audio session is active.
     var tone: CallTone?
 
     init(id: String, uuid: UUID, direction: CallDirection, phase: CallPhase, systemUi: Bool,
-         extra: [String: String], label: String?, now: Date) {
+         extra: [String: String], label: String?) {
         self.id = id
         self.uuid = uuid
         self.direction = direction
@@ -105,7 +102,6 @@ final class CallRecord {
         self.extra = extra
         self.label = label
         self.tag = CallTag.make()
-        self.createdAt = now
     }
 
     /// Raises seq for a change or an event of this record and returns it.

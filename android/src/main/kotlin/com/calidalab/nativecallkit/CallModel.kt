@@ -5,7 +5,7 @@
  * @author      Kennt Kim
  * @company     Calida Lab
  * @created     2026-12-18
- * @lastUpdated 2026-12-18
+ * @lastUpdated 2026-12-18 (design 7th: no creation time or pending end cause — nothing read them)
  *
  * @functions
  *  - CallDirection / CallPhase / EndCause / AckKind / AudioRoute / CallTone / MuteSource: wire enums
@@ -76,7 +76,6 @@ class CallRecord(
     val extra: Map<String, String>,
     /** In memory only; never logged, never in Telecom or a notification (I-5, D-15). */
     var label: String?,
-    val createdAtMs: Long,
     /** Notification id of this call; different per call (design §7.1 step 4). */
     val notificationId: Int,
 ) {
@@ -91,8 +90,6 @@ class CallRecord(
     val pendingAcks = linkedSetOf<AckKind>()
     /** Telecom added the call (addCall's block ran). */
     var added = false
-    /** The cause the plugin chose for an end it asked Telecom for. */
-    var pendingEndCause: EndCause? = null
     /** The microphone foreground-service type is held for this call. */
     var micHeld = false
     var tone: CallTone? = null

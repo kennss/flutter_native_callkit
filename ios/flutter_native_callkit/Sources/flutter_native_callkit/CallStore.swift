@@ -6,7 +6,7 @@
 // @author      Kennt Kim
 // @company     Calida Lab
 // @created     2026-12-18
-// @lastUpdated 2026-12-18 (hasCall: what the event hub keeps events for)
+// @lastUpdated 2026-12-18 (design 7th: knows(_:) removed — nothing outside the tests read it)
 //
 // @functions
 //  - CallStore.live(_:) / liveRecord / tombstone(_:) / isRecentlyEnded(_:): lookups
@@ -16,7 +16,6 @@
 //  - CallStore.rememberEnded(_:now:): an id ended before it was known (late invite, design §4.1)
 //  - CallStore.acknowledge(_:kind:): clear a pending ack; a tombstone with none left is removed
 //  - CallStore.expire(now:): drop tombstones and recently-ended ids older than 35 s
-//  - CallStore.knows(_:): the id has a record, a tombstone or a recently-ended entry
 //  - CallStore.hasCall(_:): the id has a record or a tombstone (the app may still need its events)
 //  - CallStore.snapshots(): live records then tombstones, as wire maps
 //
@@ -150,11 +149,6 @@ final class CallStore {
     func hasCall(_ id: String) -> Bool {
         check()
         return records[id] != nil || tombstones[id] != nil
-    }
-
-    func knows(_ id: String) -> Bool {
-        check()
-        return records[id] != nil || tombstones[id] != nil || recentlyEnded[id] != nil
     }
 
     func snapshots() -> [[String: Any]] {

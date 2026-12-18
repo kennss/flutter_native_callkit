@@ -5,11 +5,11 @@
  * @author      Kennt Kim
  * @company     Calida Lab
  * @created     2026-12-18
- * @lastUpdated 2026-12-18
+ * @lastUpdated 2026-12-18 (design 7th: NOTIFICATION_ID_BASE)
  *
  * @functions
  *  - CallKitConfig.load(context): meta-data com.calidalab.nativecallkit.* with defaults
- *  - CallKitConfig.text(context, name, fallback): a string resource the app may override, else English
+ *  - notificationIdBase: the first of the plugin's notification ids (base…base+CALL_IDS, design §7.1)
  */
 
 package com.calidalab.nativecallkit
@@ -25,9 +25,30 @@ data class CallKitConfig(
     val ringtoneRes: Int,
     val ringbackRes: Int,
     val busyRes: Int,
+    /** First notification id the plugin uses (Docs/PROTOCOL.md §6); the app keeps clear of the range. */
+    val notificationIdBase: Int = DEFAULT_NOTIFICATION_ID_BASE,
 ) {
+    init {
+        // 0 means "no notification" to the call service (design §7.1).
+        require(notificationIdBase >= 1 && notificationIdBase <= Int.MAX_VALUE - CallNotifications.CALL_IDS) {
+            "notification id base out of range"
+        }
+    }
+
     companion object {
         private const val PREFIX = "com.calidalab.nativecallkit."
+        const val DEFAULT_NOTIFICATION_ID_BASE = 7_100
+
+        /**
+         * The configured base when its whole range is usable: ids from 1 (0 is
+         * "no notification" and startForeground refuses it) to Int.MAX_VALUE.
+         * Anything else is a configuration error: one log line and the default.
+         */
+        fun notificationIdBase(configured: Int): Int {
+            if (configured >= 1 && configured <= Int.MAX_VALUE - CallNotifications.CALL_IDS) return configured
+            Diag.error("NOTIFICATION_ID_BASE out of range, default used")
+            return DEFAULT_NOTIFICATION_ID_BASE
+        }
 
         fun load(context: Context): CallKitConfig {
             val meta: Bundle = try {
@@ -46,10 +67,8 @@ data class CallKitConfig(
                 ringtoneRes = meta.getInt(PREFIX + "RINGTONE", 0),
                 ringbackRes = meta.getInt(PREFIX + "RINGBACK", 0),
                 busyRes = meta.getInt(PREFIX + "BUSY", 0),
+                notificationIdBase = notificationIdBase(meta.getInt(PREFIX + "NOTIFICATION_ID_BASE", DEFAULT_NOTIFICATION_ID_BASE)),
             )
         }
-
-        /** The app's override of a nck_ string, else the plugin's English default. */
-        fun text(context: Context, resId: Int): String = context.getString(resId)
     }
 }

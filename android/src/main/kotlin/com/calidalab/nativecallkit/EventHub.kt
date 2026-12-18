@@ -7,7 +7,7 @@
  * @author      Kennt Kim
  * @company     Calida Lab
  * @created     2026-12-18
- * @lastUpdated 2026-12-18 (a call's events kept while it has a record or a tombstone)
+ * @lastUpdated 2026-12-18 (design 7th: hasListener removed — nothing read it)
  *
  * @functions
  *  - EventHub.post(map, id, nowMs): queue an event and send it to every attached sink
@@ -41,9 +41,6 @@ class EventHub {
     private val listeners = LinkedHashMap<UUID, Listener>()
 
     val queuedCount: Int get() = items.size
-
-    /** Any engine is listening now. */
-    val hasListener: Boolean get() = listeners.values.any { it.sink != null }
 
     fun post(map: Map<String, Any?>, id: String?, nowMs: Long) {
         val item = Item(next++, id, map, nowMs)

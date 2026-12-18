@@ -4,7 +4,7 @@
 /// @author      Kennt Kim
 /// @company     Calida Lab
 /// @created     2026-12-18
-/// @lastUpdated 2026-12-18
+/// @lastUpdated 2026-12-18 (design 7th: invalidArgument)
 ///
 /// @functions
 ///  - CallKitErrorCode.fromWire(code): maps a native error code string, unknown → failed
@@ -15,8 +15,12 @@ import 'package:flutter/foundation.dart';
 
 /// Why a call failed. The names are the wire codes native code sends.
 enum CallKitErrorCode {
-  /// The id is not a lowercase UUID, or an argument is out of range.
+  /// The id is not a lowercase UUID.
   invalidId,
+
+  /// An argument other than the id is missing, of the wrong type or out of
+  /// range (label, extra).
+  invalidArgument,
 
   /// Another call is alive (I-2: one call at a time).
   busy,

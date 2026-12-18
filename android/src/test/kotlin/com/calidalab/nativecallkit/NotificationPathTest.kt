@@ -67,6 +67,7 @@ class LiveRig(val context: Context) {
         scheduler = scheduler,
         scope = CoroutineScope(Dispatchers.Unconfined),
         clock = { scheduler.now },
+        host = tracker,
     )
     val events = mutableListOf<Map<*, *>>()
     val nm: NotificationManager = context.getSystemService(NotificationManager::class.java)

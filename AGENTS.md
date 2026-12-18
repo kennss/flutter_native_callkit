@@ -13,8 +13,8 @@ SnowChat-specific code: anything app-specific comes in through configuration
 
 - License: Apache-2.0 (`LICENSE`, `NOTICE`). The repository is private for now and will be made public.
 - Owner and sole author: Kennt Kim (Calida Lab).
-- Status: design 6th revision; P1 implementation done on both platforms (Dart, iOS, Android, with unit tests);
-  next are the reviews and the device tests (P2 iPhone, P3 Android), then SnowChat integration (P4).
+- Status: design 7th revision (independent review X-01…X-10 implemented, with unit and emulator tests);
+  next are the device tests (P2 iPhone, P3 Android), then SnowChat integration (P4).
 
 ## The design is the specification
 
@@ -35,7 +35,7 @@ and change the design first when the code has to differ from it.
 | I-2 | One call at a time. A report or start for **another** id while a call is alive fails with `busy` before any notification, ringtone or Telecom registration. CallKit does **not** enforce this (it accepts a second call even with `maximumCallGroups = 1`). The plugin never sends anything to the remote side. |
 | I-3 | A bad id is a defined error, never a crash. |
 | I-4 | No system call history: iOS `includesCallsInRecents = false`; Android self-managed only, `isLogExcluded` where available; no call-back handler. |
-| I-5 | Calls are shown anonymously; a name only via `updateLabel`, held in memory. Android notifications are always anonymous (D-15). |
+| I-5 | Calls are shown anonymously; a name only via `updateLabel` or an outgoing call's `startOutgoing(label:)`, held in memory. Android notifications are always anonymous (D-15). |
 | I-6 | No call id, nonce, name or token in any log of any build. A random per-call tag is allowed. |
 | I-7 | No call data on disk. Records and tombstones live in process memory; after the end, at most 35 s, without names. |
 | I-8 | While a CallKit call exists, neither plugin nor app calls `AVAudioSession.setActive`. Speaker = `overrideOutputAudioPort` only. Single instrumented exception: design §6.3 "didActivate never came". |
@@ -101,7 +101,7 @@ probes/                    Throw-away confirmation-test apps (not built with the
 bash scripts/check_conventions.sh                     # headers, English only, logging bans, TODO docs
 flutter analyze && flutter test                       # Dart
 cd example && flutter build ios --simulator --debug   # iOS compile check
-cd example/ios && xcodebuild test -workspace Runner.xcworkspace -scheme Runner -destination 'platform=iOS Simulator,name=iPhone 16 Pro'
+cd example/ios && xcodebuild test -workspace Runner.xcworkspace -scheme Runner -destination 'platform=iOS Simulator,name=iPhone 17,OS=27.2'
 cd example/android && ./gradlew :flutter_native_callkit:testDebugUnitTest   # Android unit tests
 ```
 Toolchain: Flutter 3.47.9, AGP 8.11.1, Gradle 8.14, Kotlin 2.2.20, compileSdk 36, minSdk 26, JVM 17, Xcode 27.

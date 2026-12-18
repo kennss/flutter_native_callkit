@@ -104,7 +104,7 @@ class CallControllerTest {
         val rig = Rig()
         val control = rig.ringing()
         assertEquals("platformRefused", rig.call { rig.controller.answer(ID_A, it) }.failure?.code)
-        rig.controller.host.resumed = true
+        rig.host.resumed = true
         rig.log.clear()
         assertNull(rig.call { rig.controller.answer(ID_A, it) }.failure)
         assertEquals("microphone before Telecom's answer", "foreground RINGING mic=true", rig.log[0])
@@ -168,7 +168,7 @@ class CallControllerTest {
         rig.telecom.events().onAnswer()
         rig.platform.micAllowed = true
         rig.platform.foregrounds.clear()
-        rig.controller.host.resumed = true
+        rig.host.resumed = true
         rig.controller.onHostResumed()
         assertEquals(listOf(NotificationKind.ONGOING to true), rig.platform.foregrounds)
         rig.platform.foregrounds.clear()
@@ -442,7 +442,7 @@ class CallControllerTest {
         assertEquals("unknownCall", rig.call { rig.controller.showIncomingScreen(ID_A, it) }.failure?.code)
         rig.ringing()
         assertEquals("platformRefused", rig.call { rig.controller.showIncomingScreen(ID_A, it) }.failure?.code)
-        rig.controller.host.resumed = true
+        rig.host.resumed = true
         assertNull(rig.call { rig.controller.showIncomingScreen(ID_A, it) }.failure)
         assertEquals(1, rig.platform.incomingScreens)
         rig.telecom.events().onAnswer()

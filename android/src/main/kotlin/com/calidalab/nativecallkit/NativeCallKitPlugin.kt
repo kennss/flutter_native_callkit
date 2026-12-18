@@ -6,7 +6,8 @@
  * @author      Kennt Kim
  * @company     Calida Lab
  * @created     2026-12-18
- * @lastUpdated 2026-12-18
+ * @lastUpdated 2026-12-18 (design 7th: a second answer throws only in a debuggable app; label / extra out of
+ *              the limits is invalidArgument)
  *
  * @functions
  *  - NativeCallKitPlugin.onAttachedToEngine / onDetachedFromEngine: channels and the process core
@@ -18,6 +19,7 @@
 
 package com.calidalab.nativecallkit
 
+import android.content.pm.ApplicationInfo
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
@@ -39,10 +41,19 @@ object CallIds {
     fun isValidLabel(label: String): Boolean = label.length <= MAX_LABEL
 }
 
-/** Answers a method call once (CONVENTIONS.md §5). */
-class OnceReply(private var result: MethodChannel.Result?) : Reply {
+/**
+ * Answers a method call once (CONVENTIONS.md §5). A second answer is a defect:
+ * it throws in a debuggable app and is dropped with one log line otherwise — a
+ * release app is not killed in the middle of a call (design §7.7).
+ */
+class OnceReply(private var result: MethodChannel.Result?, private val strict: Boolean) : Reply {
     override fun done(value: Any?, failure: Failure?) {
-        val r = result ?: error("a method call was answered twice")
+        val r = result
+        if (r == null) {
+            check(!strict) { "a method call was answered twice" }
+            Diag.error("a method call was answered twice")
+            return
+        }
         result = null
         if (failure == null) r.success(value) else r.error(failure.code, failure.message, null)
     }
@@ -53,9 +64,11 @@ class NativeCallKitPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Even
     private var methods: MethodChannel? = null
     private var events: EventChannel? = null
     private var core: CallKitCore? = null
+    private var debuggable = false
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         core = CallKitCore.get(binding.applicationContext)
+        debuggable = binding.applicationContext.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
         methods = MethodChannel(binding.binaryMessenger, "flutter_native_callkit/methods").also { it.setMethodCallHandler(this) }
         events = EventChannel(binding.binaryMessenger, "flutter_native_callkit/events").also { it.setStreamHandler(this) }
     }
@@ -77,7 +90,7 @@ class NativeCallKitPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Even
     }
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
-        val reply = OnceReply(result)
+        val reply = OnceReply(result, debuggable)
         val c = core?.controller ?: return reply.fail(Failure.failed("plugin not attached"))
         when (call.method) {
             "calls" -> return reply.ok(c.calls())
@@ -94,41 +107,42 @@ class NativeCallKitPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Even
         }
         when (call.method) {
             "reportIncoming" -> {
-                val extra = stringMap(call.argument<Any>("extra")) ?: return reply.fail(Failure.INVALID)
-                if (!CallIds.isValidExtra(extra)) return reply.fail(Failure.INVALID)
+                val extra = stringMap(call.argument<Any>("extra")) ?: return reply.fail(Failure.INVALID_ARGUMENT)
+                if (!CallIds.isValidExtra(extra)) return reply.fail(Failure.INVALID_ARGUMENT)
                 c.reportIncoming(id, extra, reply)
             }
             "startOutgoing" -> {
                 val label = call.argument<String>("label")
-                if (label != null && !CallIds.isValidLabel(label)) return reply.fail(Failure.INVALID)
+                if (label != null && !CallIds.isValidLabel(label)) return reply.fail(Failure.INVALID_ARGUMENT)
                 c.startOutgoing(id, label, reply)
             }
             "reportConnecting" -> c.reportConnecting(id, reply)
             "reportConnected" -> c.reportConnected(id, reply)
             "updateLabel" -> {
                 val label = call.argument<String>("label")
-                if (label == null || !CallIds.isValidLabel(label)) return reply.fail(Failure.INVALID)
+                if (label == null) return reply.fail(Failure.INVALID_ARGUMENT)
+                if (!CallIds.isValidLabel(label)) return reply.fail(Failure.INVALID_ARGUMENT)
                 c.updateLabel(id, label, reply)
             }
             "answer" -> c.answer(id, reply)
             "setMuted" -> {
-                val muted = call.argument<Boolean>("muted") ?: return reply.fail(Failure.INVALID)
+                val muted = call.argument<Boolean>("muted") ?: return reply.fail(Failure.INVALID_ARGUMENT)
                 c.setMuted(id, muted, reply)
             }
             "setSpeaker" -> {
-                val on = call.argument<Boolean>("on") ?: return reply.fail(Failure.INVALID)
+                val on = call.argument<Boolean>("on") ?: return reply.fail(Failure.INVALID_ARGUMENT)
                 c.setSpeaker(id, on, reply)
             }
             "endCall" -> {
-                val cause = EndCause.fromWire(call.argument<String>("cause")) ?: return reply.fail(Failure.INVALID)
+                val cause = EndCause.fromWire(call.argument<String>("cause")) ?: return reply.fail(Failure.INVALID_ARGUMENT)
                 c.endCall(id, cause, reply)
             }
             "acknowledge" -> {
-                val kind = AckKind.fromWire(call.argument<String>("kind")) ?: return reply.fail(Failure.INVALID)
+                val kind = AckKind.fromWire(call.argument<String>("kind")) ?: return reply.fail(Failure.INVALID_ARGUMENT)
                 c.acknowledge(id, kind, reply)
             }
             "playTone" -> {
-                val tone = CallTone.fromWire(call.argument<String>("tone")) ?: return reply.fail(Failure.INVALID)
+                val tone = CallTone.fromWire(call.argument<String>("tone")) ?: return reply.fail(Failure.INVALID_ARGUMENT)
                 c.playTone(id, tone, reply)
             }
             "stopTone" -> c.stopTone(id, reply)

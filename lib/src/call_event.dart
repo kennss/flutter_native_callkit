@@ -4,12 +4,13 @@
 /// @author      Kennt Kim
 /// @company     Calida Lab
 /// @created     2026-12-18
-/// @lastUpdated 2026-12-18
+/// @lastUpdated 2026-12-18 (design 7th: ActionTimedOut.action is an enum)
 ///
 /// @functions
 ///  - CallEvent.fromWire(map): decodes one wire event, null when unknown or malformed
 ///  - CallShown / CallAnswered / CallEnded / MuteChanged / AudioActivated / AudioDeactivated / AudioRouteChanged /
 ///  -   ActionTimedOut / ProviderReset / VoipToken / EventsDropped: the events; toString holds no id (I-6)
+///  - TimedOutAction: the CallKit action that timed out (unknown names → other)
 library;
 
 import 'package:flutter/foundation.dart';
@@ -41,7 +42,8 @@ sealed class CallEvent {
     if (id is! String) return null;
     if (kind == 'actionTimedOut') {
       final action = map['action'];
-      return action is String ? ActionTimedOut(id, action) : null;
+      if (action is! String) return null;
+      return ActionTimedOut(id, enumFromWire(TimedOutAction.values, action) ?? TimedOutAction.other);
     }
     final seq = map['seq'];
     if (seq is! int) return null;
@@ -173,14 +175,24 @@ final class AudioRouteChanged extends CallRecordEvent {
   String toString() => 'AudioRouteChanged(${route.name}, seq $seq)';
 }
 
+/// The CallKit action that timed out (design §4.3).
+enum TimedOutAction {
+  answer,
+  end,
+  start,
+  mute,
+
+  /// Any other action, or a name this version does not know.
+  other,
+}
+
 /// iOS: CallKit timed out performing an action of this call.
 final class ActionTimedOut extends CallEvent {
   const ActionTimedOut(this.id, this.action);
 
   final String id;
 
-  /// The action: answer, end, start, mute.
-  final String action;
+  final TimedOutAction action;
 
   @override
   bool operator ==(Object other) => other is ActionTimedOut && other.id == id && other.action == action;
@@ -189,7 +201,7 @@ final class ActionTimedOut extends CallEvent {
   int get hashCode => Object.hash(id, action);
 
   @override
-  String toString() => 'ActionTimedOut($action)';
+  String toString() => 'ActionTimedOut(${action.name})';
 }
 
 /// iOS: the call provider reset; every record became a tombstone with

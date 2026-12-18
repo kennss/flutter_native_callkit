@@ -11,8 +11,7 @@
  * @author      Kennt Kim
  * @company     Calida Lab
  * @created     2026-12-18
- * @lastUpdated 2026-12-18 (decline / hang up through the call service while the engine is attached; a plain
- *              ongoing notification when no foreground service is possible)
+ * @lastUpdated 2026-12-18 (design 7th: CALL_IDS and NO_NOTIFICATION, the range of the plugin's notification ids)
  *
  * @functions
  *  - CallNotifications.channels(context): incoming (high, silent: the plugin rings) and ongoing channels
@@ -36,6 +35,10 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.Person
 
 object CallNotifications {
+    /** Calls take ids base…base+CALL_IDS-1 in turn; base+CALL_IDS is the service's placeholder (design §7.1). */
+    const val CALL_IDS = 64
+    /** A tombstone that gave its notification id up (CallStore.releaseNotification). */
+    const val NO_NOTIFICATION = 0
     const val CHANNEL_INCOMING = "nck_incoming_v1"
     const val CHANNEL_ONGOING = "nck_ongoing_v1"
     const val EXTRA_ID = "com.calidalab.nativecallkit.id"

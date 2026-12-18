@@ -92,7 +92,11 @@ another project keeps its copyright line in `NOTICE`.
 ## 5. State and threading
 
 - **One owner of call state per platform: `CallStore`.** Nothing else holds per-call state
-  (no "current call" globals — that was the root of upstream bugs).
+  (no "current call" globals — that was the root of upstream bugs). The plumbing of a call's requests in
+  flight (the Telecom control, timers, waiting replies) is not state: it lives in one `CallSession` per id,
+  made with the record and cleared in one place when the call ends or its add fails (design §7.7). Android's
+  flow collectors of a call are the Telecom adapter's: one job per call, made and cancelled inside that
+  call's addCall coroutine. The call service's start queue is static because it exists before the service does.
 - iOS: `CallStore` mutates only on its own serial `DispatchQueue`; `CXProvider` is created with that
   queue as its delegate queue. Method-channel replies and event sends hop to the main thread.
 - Android: `CallStore` mutates only on the main thread (`Dispatchers.Main.immediate`); core-telecom
@@ -104,7 +108,7 @@ another project keeps its copyright line in `NOTICE`.
 ## 6. Errors
 
 - All failures surface as `CallKitException(code, message)` with
-  `code ∈ {invalidId, busy, alreadyEnded, unknownCall, platformRefused, unsupported, failed}`.
+  `code ∈ {invalidId, invalidArgument, busy, alreadyEnded, unknownCall, platformRefused, unsupported, failed}`.
   Native code sends these exact strings; Dart maps unknown codes to `failed`.
 - Validate ids at the boundary (lowercase UUID) on both sides; a bad id is `invalidId`, never a crash.
 - Don't swallow errors silently: either they become an error code, an event, or a diagnostic log line

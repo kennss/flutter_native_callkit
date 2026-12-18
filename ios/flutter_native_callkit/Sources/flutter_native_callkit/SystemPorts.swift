@@ -6,7 +6,7 @@
 // @author      Kennt Kim
 // @company     Calida Lab
 // @created     2026-12-18
-// @lastUpdated 2026-12-18
+// @lastUpdated 2026-12-18 (design 7th: .allowBluetoothHFP, the name of the iOS 26 SDK)
 //
 // @functions
 //  - ProviderPort / CallKitProvider: reportNewIncomingCall, reportCall(endedAt:), outgoing progress, updates
@@ -146,11 +146,11 @@ final class SystemAudioSession: AudioSessionPort {
     var session: AVAudioSession { AVAudioSession.sharedInstance() }
 
     func configureForCall() throws {
-        // .allowBluetoothHFP was named .allowBluetooth before iOS 26 SDKs; the
-        // raw value is the same. HFP must be allowed for a headset microphone
-        // (design §6.3, F5-05).
+        // HFP must be allowed for a headset microphone (design §6.3, F5-05).
+        // .allowBluetoothHFP is available from iOS 1.0 in the iOS 26 SDK
+        // (0x4, the value .allowBluetooth had; that name is deprecated).
         try session.setCategory(.playAndRecord, mode: .voiceChat,
-                                options: [.allowBluetooth, .allowBluetoothA2DP, .duckOthers])
+                                options: [.allowBluetoothHFP, .allowBluetoothA2DP, .duckOthers])
         try session.setPreferredSampleRate(48_000)
         try session.setPreferredIOBufferDuration(0.02)
     }

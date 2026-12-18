@@ -6,7 +6,10 @@
  * @author      Kennt Kim
  * @company     Calida Lab
  * @created     2026-12-18
- * @lastUpdated 2026-12-18 (second review: declineFromScreen, onHostChanged, the hub purge by record or tombstone)
+ * @lastUpdated 2026-12-18 (design 7th: one CallSession per call, the record ends before Telecom is disconnected,
+ *              outgoing adds share the first result, an error while showing ends the call failed,
+ *              reportConnected needs an answer, a label change bumps seq, notification ids in a range never
+ *              shared with a call still kept, an answer that cannot start or whose call ends is answered)
  *
  * @functions
  *  - CallController.reportIncoming / startOutgoing / reportConnecting / reportConnected / updateLabel / answer /
@@ -16,6 +19,8 @@
  *  - CallController.disconnectCode(cause): EndCause → android.telecom.DisconnectCause code
  *  - Failure / Reply: the method-channel error codes and the single reply
  *  - PlatformPort / SchedulerPort / AudioPort: what the controller asks of Android (fakes in tests)
+ *  - HostState / MutableHostState: the host activity, read live (HostTracker in the app, a settable one in tests)
+ *  - CallSession: the plumbing of one call's requests in flight (design §7.7)
  */
 
 package com.calidalab.nativecallkit
@@ -27,7 +32,8 @@ import kotlinx.coroutines.launch
 /** A method-channel error (Docs/PROTOCOL.md §1). Messages are fixed texts (I-6). */
 data class Failure(val code: String, val message: String) {
     companion object {
-        val INVALID = Failure("invalidId", "invalid argument")
+        val INVALID = Failure("invalidId", "invalid id")
+        val INVALID_ARGUMENT = Failure("invalidArgument", "invalid argument")
         val BUSY = Failure("busy", "another call is alive")
         val ALREADY_ENDED = Failure("alreadyEnded", "the call has ended")
         val UNKNOWN = Failure("unknownCall", "no such call")
@@ -80,10 +86,18 @@ interface SchedulerPort {
     fun after(ms: Long, block: () -> Unit): Cancellable
 }
 
-/** Host activity state, set by HostTracker. */
-class HostState {
-    var alive = false
-    var resumed = false
+/** The host activity, read live (design §7.7): HostTracker in the app. */
+interface HostState {
+    /** A host activity exists and is not finishing (its engine is attached). */
+    val alive: Boolean
+    /** A host activity is resumed (the app is visible). */
+    val resumed: Boolean
+}
+
+/** A HostState the tests set. */
+class MutableHostState : HostState {
+    override var alive = false
+    override var resumed = false
 }
 
 class CallController(
@@ -97,23 +111,30 @@ class CallController(
     private val scheduler: SchedulerPort,
     private val scope: CoroutineScope,
     private val clock: () -> Long,
+    val host: HostState = MutableHostState(),
 ) {
     val store = CallStore()
     val hub = EventHub()
     val grant = AcceptGrant()
-    val host = HostState()
 
-    private val controls = HashMap<String, TelecomControl>()
-    /** Calls ended before Telecom added them: disconnect on add. */
-    private val disconnectOnAdd = HashMap<String, Int>()
-    private val ringTimers = HashMap<String, Cancellable>()
-    /** Replies of reports of an id Telecom is still adding: same result as the first. */
-    private val addWaiters = HashMap<String, MutableList<Reply>>()
-    /** Callers of an answer already on its way to Telecom: one request, one result. */
-    private val answering = HashMap<String, MutableList<(Boolean) -> Unit>>()
+    /**
+     * The plumbing of one call's requests in flight (design §7.7): not call
+     * state (that is the store's), made with the record and dropped in one
+     * place when the call ends or its add fails.
+     */
+    private class CallSession(val events: Events) {
+        var control: TelecomControl? = null
+        var ringTimer: Cancellable? = null
+        /** Replies waiting for Telecom's add: they all get its result; null once it came. */
+        var addReplies: MutableList<Reply>? = null
+        /** Callers of an answer already on its way to Telecom: one request, one result (null = answered). */
+        var answering: MutableList<(Failure?) -> Unit>? = null
+    }
+
+    private val sessions = HashMap<String, CallSession>()
     private val observers = LinkedHashSet<() -> Unit>()
     private var registered = false
-    private var nextNotificationId = 7_100
+    private var notificationTurn = 0
 
     /** Activities follow the calls through this (incoming screen, answer, decline). */
     fun observe(observer: () -> Unit) {
@@ -139,13 +160,9 @@ class CallController(
     fun reportIncoming(id: String, extra: Map<String, String>, reply: Reply) {
         when (store.admit(id)) {
             Admission.SAME_LIVE -> {
-                val waiting = addWaiters[id]
-                return when {
-                    // The id is a live outgoing call: not this incoming call.
-                    store.live(id)?.direction != CallDirection.INCOMING -> reply.fail(Failure.BUSY)
-                    waiting != null -> waiting.add(reply).let { }
-                    else -> reply.ok()
-                }
+                // The id is a live outgoing call: not this incoming call.
+                if (store.live(id)?.direction != CallDirection.INCOMING) return reply.fail(Failure.BUSY)
+                return joinAdd(id, reply)
             }
             Admission.ALREADY_ENDED -> return reply.fail(Failure.ALREADY_ENDED)
             Admission.BUSY -> {
@@ -155,20 +172,26 @@ class CallController(
             Admission.NEW -> Unit
         }
         if (!registerIfIdle()) return reply.fail(Failure.failed("Telecom registration failed"))
-        val r = CallRecord(id, CallDirection.INCOMING, CallPhase.RINGING, extra, null, clock(), nextNotificationId++)
-        store.insert(r)
+        val r = CallRecord(id, CallDirection.INCOMING, CallPhase.RINGING, extra, null, nextNotificationId())
+        val events = open(r, reply)
         startRingTimer(r)
         Diag.info("report ${r.tag}")
-        addWaiters[id] = mutableListOf(reply)
-        telecom.addCall(CallSpec(id, true, anonymousLabel), Events(r) { failure ->
-            addWaiters.remove(id)?.forEach { if (failure == null) it.ok() else it.fail(failure) }
-        })
+        telecom.addCall(CallSpec(id, true, anonymousLabel), events)
     }
 
     fun startOutgoing(id: String, label: String?, reply: Reply) {
         when (store.admit(id)) {
-            Admission.SAME_LIVE ->
-                return if (store.live(id)?.direction == CallDirection.OUTGOING) reply.ok() else reply.fail(Failure.BUSY)
+            Admission.SAME_LIVE -> {
+                val live = store.live(id)
+                if (live?.direction != CallDirection.OUTGOING) return reply.fail(Failure.BUSY)
+                // Same id again: only a new label (Docs/PROTOCOL.md §3).
+                if (label != null && label != live.label) {
+                    live.label = label
+                    live.bump()
+                    changed()
+                }
+                return joinAdd(id, reply)
+            }
             Admission.ALREADY_ENDED -> return reply.fail(Failure.ALREADY_ENDED)
             Admission.BUSY -> {
                 Diag.info("start refused: busy")
@@ -177,12 +200,10 @@ class CallController(
             Admission.NEW -> Unit
         }
         if (!registerIfIdle()) return reply.fail(Failure.failed("Telecom registration failed"))
-        val r = CallRecord(id, CallDirection.OUTGOING, CallPhase.DIALING, emptyMap(), label, clock(), nextNotificationId++)
-        store.insert(r)
+        val r = CallRecord(id, CallDirection.OUTGOING, CallPhase.DIALING, emptyMap(), label, nextNotificationId())
+        val events = open(r, reply)
         Diag.info("start ${r.tag}")
-        telecom.addCall(CallSpec(id, false, anonymousLabel), Events(r) { failure ->
-            if (failure == null) reply.ok() else reply.fail(failure)
-        })
+        telecom.addCall(CallSpec(id, false, anonymousLabel), events)
     }
 
     fun reportConnecting(id: String, reply: Reply) {
@@ -196,10 +217,12 @@ class CallController(
 
     fun reportConnected(id: String, reply: Reply) {
         val r = liveOrFail(id, reply) ?: return
+        // States run in order: an incoming call is active only after its answer (Docs/PROTOCOL.md §3).
+        if (r.direction == CallDirection.INCOMING && !r.answered) return reply.fail(Failure.failed("not answered"))
         if (r.phase != CallPhase.ACTIVE) {
             r.phase = CallPhase.ACTIVE
             r.bump()
-            controls[id]?.let { c -> scope.launch { if (!c.setActive()) Diag.error("setActive refused ${r.tag}") } }
+            sessions[id]?.control?.let { c -> scope.launch { if (!c.setActive()) Diag.error("setActive refused ${r.tag}") } }
             Diag.info("connected ${r.tag}")
         }
         reply.ok()
@@ -208,8 +231,11 @@ class CallController(
     fun updateLabel(id: String, label: String, reply: Reply) {
         val r = liveOrFail(id, reply) ?: return
         // Memory only: the incoming screen shows it; Telecom and notifications never do (D-15).
-        r.label = label
-        changed()
+        if (label != r.label) {
+            r.label = label
+            r.bump()
+            changed()
+        }
         reply.ok()
     }
 
@@ -220,7 +246,7 @@ class CallController(
         // Only a visible host may answer: an answer from the background keeps
         // no microphone on Android 17 (S-2 ③, design §7.1).
         if (!host.resumed) return reply.fail(Failure.REFUSED)
-        answerVisible(r) { ok -> if (ok) reply.ok() else reply.fail(Failure.REFUSED) }
+        answerVisible(r) { failure -> if (failure == null) reply.ok() else reply.fail(failure) }
     }
 
     fun setMuted(id: String, muted: Boolean, reply: Reply) {
@@ -236,7 +262,7 @@ class CallController(
 
     fun setSpeaker(id: String, on: Boolean, reply: Reply) {
         val r = liveOrFail(id, reply) ?: return
-        val control = controls[id] ?: return reply.fail(Failure.REFUSED)
+        val control = sessions[id]?.control ?: return reply.fail(Failure.REFUSED)
         val target: AudioRoute? = if (on) {
             AudioRoute.SPEAKER
         } else {
@@ -281,7 +307,7 @@ class CallController(
         val notificationId = store.tombstone(id)?.notificationId
         store.acknowledge(id, kind)
         // A tombstone fully handled is gone: its notification and intents too (§7.2).
-        if (notificationId != null && store.tombstone(id) == null) platform.cancel(notificationId)
+        if (notificationId != null && store.tombstone(id) == null) cancelNotification(notificationId)
         hub.purge(store::hasCall, clock())
         settleForeground()
         reply.ok()
@@ -335,7 +361,7 @@ class CallController(
         if (r.direction != CallDirection.INCOMING || r.answered) return
         grant.acceptPending(id, clock())
         scheduler.after(AcceptGrant.PENDING_LIFETIME_MS) { grant.expire(clock()) }
-        answerVisible(r) { ok -> if (!ok) grant.callEnded(id) }
+        answerVisible(r) { failure -> if (failure != null) grant.callEnded(id) }
         if (!host.resumed) platform.launchHost()
     }
 
@@ -391,61 +417,49 @@ class CallController(
 
     // region Telecom
 
-    private inner class Events(private val r: CallRecord, private val done: (Failure?) -> Unit) : TelecomEvents {
-        private var replied = false
-
-        private fun reply(failure: Failure?) {
-            if (replied) return
-            replied = true
-            done(failure)
-        }
+    private inner class Events(private val r: CallRecord) : TelecomEvents {
+        /** Ended before Telecom added it: the code to disconnect with on add. */
+        var endedCode: Int? = null
 
         override fun onAdded(control: TelecomControl) {
-            disconnectOnAdd.remove(r.id)?.let { code ->
-                // Ended while Telecom was adding it.
-                scope.launch { control.disconnect(code) }
-                reply(Failure.ALREADY_ENDED)
+            val s = sessions[r.id]
+            if (store.live(r.id) !== r || s == null) {
+                // Ended while Telecom was adding it; its replies already got alreadyEnded.
+                scope.launch { control.disconnect(endedCode ?: DisconnectCause.LOCAL) }
                 return
             }
-            if (store.live(r.id) !== r) {
-                scope.launch { control.disconnect(DisconnectCause.LOCAL) }
-                reply(Failure.ALREADY_ENDED)
+            s.control = control
+            try {
+                show(r)
+            } catch (e: Exception) {
+                // A call nobody sees must not stay in Telecom (design §7.1); its
+                // tombstone is not "shown", so no "Ending call" follows it.
+                Diag.error("call not shown ${r.tag}: ${e.javaClass.simpleName}")
+                settleAdd(s, Failure.failed("the call could not be shown"))
+                endWithTelecom(r, EndCause.FAILED)
                 return
             }
-            controls[r.id] = control
             r.added = true
-            if (r.direction == CallDirection.INCOMING) {
-                // Ringing: phoneCall only — the microphone is refused while ringing (S-2 ②).
-                platform.foreground(r, NotificationKind.RINGING, false) { held -> r.micHeld = held }
-                ringer.start()
-                r.bump()
-                hub.post(CallEventWire.shown(r), r.id, clock())
-                Diag.info("shown ${r.tag}")
-            } else {
-                // startOutgoing is called while the app is visible: microphone at start.
-                grant.callUnderWay(r.id)
-                platform.foreground(r, NotificationKind.ONGOING, true) { held -> r.micHeld = held }
+            // Connected before Telecom added it: Telecom learns it now.
+            if (r.phase == CallPhase.ACTIVE) {
+                scope.launch { if (!control.setActive()) Diag.error("setActive refused ${r.tag}") }
             }
-            // Notifications of ended calls give way to this call's (§7.2).
-            settleForeground()
-            changed()
-            reply(null)
+            settleAdd(s, null)
         }
 
         override fun onAddFailed() {
-            disconnectOnAdd.remove(r.id)
-            if (store.live(r.id) === r) {
-                Diag.error("Telecom refused ${r.tag}")
-                cancelRing(r.id)
-                store.remove(r.id)
-                // An incoming id Telecom refused must not ring again from a late push.
-                if (r.direction == CallDirection.INCOMING) {
-                    store.rememberEnded(r.id, clock())
-                    scheduleExpiry()
-                }
-                changed()
+            if (store.live(r.id) !== r) return
+            Diag.error("Telecom refused ${r.tag}")
+            val s = sessions.remove(r.id)
+            s?.ringTimer?.cancel()
+            store.remove(r.id)
+            // An incoming id Telecom refused must not ring again from a late push.
+            if (r.direction == CallDirection.INCOMING) {
+                store.rememberEnded(r.id, clock())
+                scheduleExpiry()
             }
-            reply(Failure.failed("Telecom refused the call"))
+            changed()
+            s?.let { settleAdd(it, Failure.failed("Telecom refused the call")) }
         }
 
         override fun onAnswer() {
@@ -459,7 +473,6 @@ class CallController(
 
         override fun onDisconnect(code: Int) {
             if (store.live(r.id) !== r) return
-            controls.remove(r.id)
             // core-telecom's legacy path reports REJECTED for Telecom's reject
             // (watch, car, Bluetooth — CallSessionLegacy.onReject) and LOCAL for
             // its other ends: only a reject is the user's decline (§4.3).
@@ -484,10 +497,29 @@ class CallController(
             onTelecomMuted(r, muted)
         }
 
+        /** Telecom no longer has the call: a call still live here ends (design §7.1). */
         override fun onFinished() {
-            controls.remove(r.id)
             if (store.live(r.id) === r) onDisconnect(DisconnectCause.LOCAL)
         }
+    }
+
+    /** Puts an added call on screen: the ringing UI, or the outgoing call's microphone. */
+    private fun show(r: CallRecord) {
+        if (r.direction == CallDirection.INCOMING) {
+            // Ringing: phoneCall only — the microphone is refused while ringing (S-2 ②).
+            platform.foreground(r, NotificationKind.RINGING, false) { held -> r.micHeld = held }
+            ringer.start()
+            r.bump()
+            hub.post(CallEventWire.shown(r), r.id, clock())
+            Diag.info("shown ${r.tag}")
+        } else {
+            // startOutgoing is called while the app is visible: microphone at start.
+            grant.callUnderWay(r.id)
+            platform.foreground(r, NotificationKind.ONGOING, true) { held -> r.micHeld = held }
+        }
+        // Notifications of ended calls give way to this call's (§7.2).
+        settleForeground()
+        changed()
     }
 
     /**
@@ -520,20 +552,81 @@ class CallController(
         return null
     }
 
+    /** Inserts a new record with its session; [reply] waits for Telecom's add. */
+    private fun open(r: CallRecord, reply: Reply): Events {
+        store.insert(r)
+        val events = Events(r)
+        sessions[r.id] = CallSession(events).also { it.addReplies = mutableListOf(reply) }
+        return events
+    }
+
+    /** A request for a live id: the first request's result if Telecom is still adding it (§7.1). */
+    private fun joinAdd(id: String, reply: Reply) {
+        val waiting = sessions[id]?.addReplies
+        if (waiting != null) waiting.add(reply) else reply.ok()
+    }
+
+    /** Answers every reply waiting for the add, once. */
+    private fun settleAdd(s: CallSession, failure: Failure?) {
+        val replies = s.addReplies ?: return
+        s.addReplies = null
+        replies.forEach { if (failure == null) it.ok() else it.fail(failure) }
+    }
+
+    /**
+     * The next notification id in turn from the configured base that no call
+     * still kept holds — an ended call keeps its id (and the intents built on
+     * it) until it is handled or 35 s passed (design §7.1, Docs/PROTOCOL.md §6).
+     * When every id is held, the oldest ended call gives its notification up.
+     */
+    private fun nextNotificationId(): Int {
+        val held = HashSet<Int>()
+        store.liveRecords.forEach { held.add(it.notificationId) }
+        store.tombstoneList.forEach { held.add(it.notificationId) }
+        for (i in 0 until CallNotifications.CALL_IDS) {
+            val turn = (notificationTurn + i) % CallNotifications.CALL_IDS
+            val id = config.notificationIdBase + turn
+            if (id !in held) {
+                notificationTurn = (turn + 1) % CallNotifications.CALL_IDS
+                return id
+            }
+        }
+        val oldest = store.tombstoneList.minByOrNull { it.endedAtMs } ?: error("no free notification id")
+        Diag.info("notification ids all held: the oldest ended call's notification is removed")
+        platform.cancel(oldest.notificationId)
+        store.releaseNotification(oldest.id)
+        return oldest.notificationId
+    }
+
+    /** Cancels a notification and its intents; an ended call that gave its id up has none. */
+    private fun cancelNotification(id: Int) {
+        if (id != CallNotifications.NO_NOTIFICATION) platform.cancel(id)
+    }
+
     /** Microphone first, from the visible window, then Telecom's answer (P5-05). */
-    private fun answerVisible(r: CallRecord, done: (Boolean) -> Unit) {
-        answering[r.id]?.let {
+    private fun answerVisible(r: CallRecord, done: (Failure?) -> Unit) {
+        val s = sessions[r.id] ?: return done(Failure.ALREADY_ENDED)
+        s.answering?.let {
             it.add(done)
             return
         }
-        val control = controls[r.id] ?: return done(false)
-        answering[r.id] = mutableListOf(done)
-        platform.foreground(r, NotificationKind.RINGING, true) { held -> r.micHeld = held }
+        val control = s.control ?: return done(Failure.REFUSED)
+        try {
+            platform.foreground(r, NotificationKind.RINGING, true) { held -> r.micHeld = held }
+        } catch (e: Exception) {
+            Diag.error("answer not started ${r.tag}: ${e.javaClass.simpleName}")
+            return done(Failure.failed("the call could not be answered"))
+        }
+        val callers = mutableListOf(done)
+        s.answering = callers
         scope.launch {
             val ok = control.answer()
             if (!ok) Diag.error("answer refused ${r.tag}")
             if (ok && store.live(r.id) === r && !r.answered) markAnswered(r)
-            answering.remove(r.id)?.forEach { it(ok) }
+            // A call that ended meanwhile already answered its callers.
+            if (s.answering !== callers) return@launch
+            s.answering = null
+            callers.forEach { it(if (ok) null else Failure.REFUSED) }
         }
     }
 
@@ -557,8 +650,9 @@ class CallController(
     }
 
     private fun startRingTimer(r: CallRecord) {
-        ringTimers[r.id] = scheduler.after(config.ringSeconds * 1000L) {
-            ringTimers.remove(r.id)
+        val s = sessions[r.id] ?: return
+        s.ringTimer = scheduler.after(config.ringSeconds * 1000L) {
+            s.ringTimer = null
             if (store.live(r.id) === r && !r.answered) {
                 Diag.info("unanswered ${r.tag}")
                 endWithTelecom(r, EndCause.UNANSWERED)
@@ -567,22 +661,37 @@ class CallController(
     }
 
     private fun cancelRing(id: String) {
-        ringTimers.remove(id)?.cancel()
+        sessions[id]?.let {
+            it.ringTimer?.cancel()
+            it.ringTimer = null
+        }
     }
 
+    /**
+     * Ends the call here first, then in Telecom (design §7.1): on Main.immediate
+     * the disconnect may run Telecom's end of the call (onFinished) before it
+     * returns, and that must find the call already ended (I-10).
+     */
     private fun endWithTelecom(r: CallRecord, cause: EndCause) {
         val code = disconnectCode(cause)
-        val control = controls.remove(r.id)
-        if (control != null) {
-            scope.launch { control.disconnect(code) }
-        } else if (!r.added) {
-            disconnectOnAdd[r.id] = code
-        }
+        val s = sessions[r.id]
+        val control = s?.control
+        if (control == null) s?.events?.endedCode = code
         finish(r, cause)
+        if (control != null) scope.launch { control.disconnect(code) }
     }
 
+    /** Ends a live record once; a call already ended does nothing (I-10). */
     private fun finish(r: CallRecord, cause: EndCause) {
-        cancelRing(r.id)
+        if (store.live(r.id) !== r) return
+        val s = sessions.remove(r.id)
+        s?.ringTimer?.cancel()
+        // Requests still waiting for Telecom: the call is over.
+        s?.let { settleAdd(it, Failure.ALREADY_ENDED) }
+        s?.answering?.let { callers ->
+            s.answering = null
+            callers.forEach { it(Failure.ALREADY_ENDED) }
+        }
         ringer.stop()
         if (r.tone != null) {
             r.tone = null
@@ -605,7 +714,7 @@ class CallController(
         val idle = store.liveRecords.isEmpty()
         val pending = store.tombstoneList.filter { it.shown && AckKind.ENDED in it.pendingAcks }
         for (t in store.tombstoneList) {
-            if (idle && t in pending) platform.ending(t) else platform.cancel(t.notificationId)
+            if (idle && t in pending) platform.ending(t) else cancelNotification(t.notificationId)
         }
         if (idle && pending.isEmpty()) platform.stopForeground()
     }
@@ -615,7 +724,7 @@ class CallController(
             val ended = store.tombstoneList.map { it.notificationId }
             store.expire(clock())
             val left = store.tombstoneList.map { it.notificationId }.toSet()
-            ended.filter { it !in left }.forEach { platform.cancel(it) }
+            ended.filter { it !in left }.forEach { cancelNotification(it) }
             hub.purge(store::hasCall, clock())
             settleForeground()
         }

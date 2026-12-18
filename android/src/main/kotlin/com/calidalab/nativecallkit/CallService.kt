@@ -8,8 +8,8 @@
  * @author      Kennt Kim
  * @company     Calida Lab
  * @created     2026-12-18
- * @lastUpdated 2026-12-18 (second review: queued requests follow the call's end, a plain notification when no
- *              foreground service is possible, a service decline needs the main engine)
+ * @lastUpdated 2026-12-18 (design 7th: the placeholder notification uses the plugin's own id, a refused update
+ *              of the notification is logged, not thrown)
  *
  * @functions
  *  - CallService.request(context, request, onMic): apply now if running, else start the service
@@ -156,8 +156,10 @@ class CallService : Service() {
             if (instance === this) return START_NOT_STICKY
             // Started with nothing to show (stop() came first): startForegroundService
             // still needs a startForeground before the stop.
-            val n = CallNotifications.build(this, CallKitCore.get(this).config, "", 1, NotificationKind.ENDING, false)
-            runCatching { ServiceCompat.startForeground(this, 1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL) }
+            // The plugin's own placeholder id: never one of the app's notifications (design §7.1).
+            val placeholder = CallKitCore.get(this).config.notificationIdBase + CallNotifications.CALL_IDS
+            val n = CallNotifications.build(this, CallKitCore.get(this).config, "", placeholder, NotificationKind.ENDING, false)
+            runCatching { ServiceCompat.startForeground(this, placeholder, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL) }
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
             stopSelf()
             return START_NOT_STICKY
@@ -165,7 +167,9 @@ class CallService : Service() {
         instance = this
         for ((request, onMic) in requests) onMic(apply(request))
         if (currentId == 0) {
-            // No startForeground succeeded: stop before Android's deadline.
+            // No startForeground succeeded: stop before Android's deadline. Safe:
+            // a refusal by policy comes after Android cleared the start-foreground
+            // requirement (ActiveServices.setServiceForegroundInnerLocked, design §7.1).
             instance = null
             stopSelf()
         }
@@ -176,7 +180,12 @@ class CallService : Service() {
     private fun apply(request: ForegroundRequest): Boolean {
         val needsStart = currentId != request.notificationId || (request.mic && !currentMic)
         if (!needsStart) {
-            getSystemService(NotificationManager::class.java).notify(request.notificationId, request.notification)
+            try {
+                getSystemService(NotificationManager::class.java).notify(request.notificationId, request.notification)
+            } catch (e: RuntimeException) {
+                // The service still holds the call's previous notification.
+                Diag.error("notification not updated: ${e.javaClass.simpleName}")
+            }
             return currentMic
         }
         for (type in types(request.mic || (currentMic && currentId == request.notificationId))) {

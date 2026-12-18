@@ -5,7 +5,7 @@
 /// @author      Kennt Kim
 /// @company     Calida Lab
 /// @created     2026-12-18
-/// @lastUpdated 2026-12-18
+/// @lastUpdated 2026-12-18 (design 7th: generated ids, invalidArgument, TimedOutAction)
 ///
 /// @functions
 ///  - _Transport: records invocations, answers from a queue, feeds wire events
@@ -13,6 +13,7 @@
 library;
 
 import 'dart:async';
+import 'dart:math';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_native_callkit/flutter_native_callkit.dart';
@@ -33,7 +34,17 @@ class _Transport implements NativeCallKitTransport {
   Stream<Object?> get wireEvents => wire.stream;
 }
 
-const _id = '0f1e2d3c-4b5a-4968-8776-655443322110';
+/// A fresh lowercase UUID v4 per run (CONVENTIONS.md §9: ids are generated in the test).
+String _newId() {
+  final r = Random.secure();
+  final b = List<int>.generate(16, (_) => r.nextInt(256));
+  b[6] = (b[6] & 0x0f) | 0x40;
+  b[8] = (b[8] & 0x3f) | 0x80;
+  final h = b.map((x) => x.toRadixString(16).padLeft(2, '0')).join();
+  return '${h.substring(0, 8)}-${h.substring(8, 12)}-${h.substring(12, 16)}-${h.substring(16, 20)}-${h.substring(20)}';
+}
+
+final _id = _newId();
 
 Map<String, Object?> _snap({String state = 'active', int seq = 3}) => {
   'id': _id,
@@ -85,7 +96,10 @@ void main() {
         NativeCallKit.reportIncoming(_id, extra: {'k': 'v' * (maxExtraValueLength + 1)}),
         throwsA(isA<CallKitException>()),
       );
-      await expectLater(NativeCallKit.updateLabel(_id, 'x' * (maxLabelLength + 1)), throwsA(isA<CallKitException>()));
+      await expectLater(
+        NativeCallKit.updateLabel(_id, 'x' * (maxLabelLength + 1)),
+        throwsA(isA<CallKitException>().having((e) => e.code, 'code', CallKitErrorCode.invalidArgument)),
+      );
       expect(t.calls, isEmpty);
       await NativeCallKit.reportIncoming(_id, extra: {'pushNonce': 'n'});
       expect(t.calls.single.$1, 'reportIncoming');
@@ -241,14 +255,14 @@ void main() {
       }
       await pumpEventQueue();
       expect(got, [
-        const CallShown(_id, 1),
-        const CallAnswered(_id, 2),
-        const MuteChanged(_id, 3, muted: true),
-        const AudioRouteChanged(_id, 4, route: AudioRoute.bluetooth),
-        const AudioActivated(_id, 5),
-        const AudioDeactivated(_id, 6),
-        const CallEnded(_id, 7, cause: EndCause.declinedByUser, answered: false, extra: {'pushNonce': 'n'}),
-        const ActionTimedOut(_id, 'answer'),
+        CallShown(_id, 1),
+        CallAnswered(_id, 2),
+        MuteChanged(_id, 3, muted: true),
+        AudioRouteChanged(_id, 4, route: AudioRoute.bluetooth),
+        AudioActivated(_id, 5),
+        AudioDeactivated(_id, 6),
+        CallEnded(_id, 7, cause: EndCause.declinedByUser, answered: false, extra: {'pushNonce': 'n'}),
+        ActionTimedOut(_id, TimedOutAction.answer),
         const ProviderReset(1),
         const VoipToken(null),
         const VoipToken('ab'),
@@ -274,13 +288,22 @@ void main() {
     });
   });
 
+  test('an action name this version does not know is other; invalidArgument decodes', () {
+    expect(
+      CallEvent.fromWire({'kind': 'actionTimedOut', 'id': _id, 'action': 'playDTMF'}),
+      ActionTimedOut(_id, TimedOutAction.other),
+    );
+    expect(CallEvent.fromWire({'kind': 'actionTimedOut', 'id': _id, 'action': 3}), isNull);
+    expect(CallKitErrorCode.fromWire('invalidArgument'), CallKitErrorCode.invalidArgument);
+  });
+
   test('no toString carries an id, a token or an extra value (I-6)', () {
     final texts = [
-      const CallShown(_id, 1),
-      const CallEnded(_id, 2, cause: EndCause.failed, answered: true, extra: {'pushNonce': 'secretnonce'}),
-      const MuteChanged(_id, 3, muted: false),
-      const AudioRouteChanged(_id, 4, route: AudioRoute.wired),
-      const ActionTimedOut(_id, 'end'),
+      CallShown(_id, 1),
+      CallEnded(_id, 2, cause: EndCause.failed, answered: true, extra: {'pushNonce': 'secretnonce'}),
+      MuteChanged(_id, 3, muted: false),
+      AudioRouteChanged(_id, 4, route: AudioRoute.wired),
+      ActionTimedOut(_id, TimedOutAction.end),
       const VoipToken('deadbeef'),
       CallSnapshot.fromWire(_snap())!,
       const CallKitException(CallKitErrorCode.busy, 'another call is alive'),
