@@ -2,7 +2,9 @@
 
 Native call screens for Flutter: **CallKit + PushKit on iOS**, **Jetpack Core-Telecom on Android**.
 
-> **Status: design stage, not usable yet.** There is no API to depend on.
+> **Status: 0.1.0 in development, not published.** Implemented on both platforms and tested on Android
+> (emulators API 35/36, a Galaxy on Android 17); iOS device tests and the first app integration are next.
+> The API may still change. The contract is [Docs/PROTOCOL.md](Docs/PROTOCOL.md).
 
 ## Goals
 
@@ -16,7 +18,7 @@ Native call screens for Flutter: **CallKit + PushKit on iOS**, **Jetpack Core-Te
 | | Framework | Notes |
 |---|---|---|
 | iOS | CallKit, PushKit | VoIP push reported to CallKit within the time iOS allows |
-| Android | `androidx.core:core-telecom` | ConnectionService below Android 14, the platform's call APIs from 14 on (handled by the library) |
+| Android | `androidx.core:core-telecom` 1.1.0 | The ConnectionService path on every Android version (minSdk 26): the transactional path of Android 14+ cannot start the call's foreground service outside an FCM allow-list window |
 
 ## License
 

@@ -1,8 +1,9 @@
 # flutter_native_callkit — wire protocol and record rules
 
-Status: normative for 0.1.0, matches the code as of 2026-12-18. The design behind it is
-`SnowChat-voip/Documentation/TO-DO/2026-12-18-native-callkit-design.md` (6th revision, Korean);
-section numbers below (§n) refer to it. When this file and the design disagree, stop and ask the owner.
+Status: normative for 0.1.0, matches the code as of 2026-12-18. The design behind it is the owner's design
+document (6th revision, Korean, kept in a private repository for now; an English copy goes to `Docs/` before
+this repository is made public). Section numbers below (§n) and "design §n" in code comments refer to it.
+When this file and the design disagree, stop and ask the owner.
 
 ## 1. Channels
 

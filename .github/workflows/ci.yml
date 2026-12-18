@@ -9,8 +9,12 @@ on:
 
 jobs:
   checks:
-    runs-on: macos-15
+    # PushKit's PKVoIPPushMetadata (iOS 26.4 SDK) must exist at compile time: the
+    # Xcode 27 image, Xcode pinned to the one used locally (27.2, iOS 27.2 SDK).
+    runs-on: xcode-27
     steps:
+      - name: Xcode 27.2
+        run: sudo xcode-select -s /Applications/Xcode_27.2.app
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -43,4 +47,4 @@ jobs:
       - name: iOS XCTest
         run: |
           (cd example && flutter build ios --simulator --debug)
-          (cd example/ios && xcodebuild test -workspace Runner.xcworkspace -scheme Runner -destination 'platform=iOS Simulator,name=iPhone 16 Pro')
+          (cd example/ios && xcodebuild test -workspace Runner.xcworkspace -scheme Runner -destination 'platform=iOS Simulator,name=iPhone 17,OS=27.2')
