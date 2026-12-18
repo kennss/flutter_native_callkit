@@ -1,0 +1,192 @@
+//
+// @file        NativeCallKit.swift
+// @description The public native API for the host app (design §5, §6.1): NativeCallKit.start, the push and
+//              host delegate protocols, the configuration read from Info.plist, and the process-wide core
+//              that every Flutter engine of the process shares.
+// @author      Kennt Kim
+// @company     Calida Lab
+// @created     2026-12-18
+// @lastUpdated 2026-12-18
+//
+// @functions
+//  - NativeCallKit.start(pushDelegate:hostDelegate:): call from application(_:didFinishLaunchingWithOptions:)
+//    before it returns; creates the CXProvider and the PKPushRegistry
+//  - NativeCallKitPushDelegate.nativeCallKitDecide(_:): the app reads a VoIP push (synchronous, on the plugin queue)
+//  - NativeCallKitHostDelegate: audio steps for RTCAudioSession, answer and end hooks (on the plugin queue)
+//  - NativeCallKitConfiguration.load(from:): the Info.plist dictionary "NativeCallKit"
+//  - CallKitCore: queue, store, hub, provider controller, push controller — one per process
+//
+
+import AVFoundation
+import CallKit
+import Foundation
+import PushKit
+import UIKit
+
+/// What the app decided about a VoIP push.
+public enum NativeCallKitPushDecision {
+    /// Report the call [callId] (lowercase UUID) with [extra] (e.g. a push
+    /// nonce; memory only, never logged).
+    case report(callId: String, extra: [String: String])
+    /// The push must be reported but cannot become a call (device locked
+    /// before first unlock, malformed payload): reported and ended at once, no
+    /// event (design §6.1).
+    case reportAndFail
+}
+
+public protocol NativeCallKitPushDelegate: AnyObject {
+    /// Called on the plugin queue, synchronously, for every VoIP push. Do not
+    /// block: no network, no keychain reads that can wait.
+    func nativeCallKitDecide(_ payload: [AnyHashable: Any]) -> NativeCallKitPushDecision
+}
+
+/// An audio step the host forwards to RTCAudioSession (design §5, §6.3). The
+/// plugin decides when; the host only calls through.
+public enum NativeCallKitAudioStep {
+    /// audioSessionDidActivate(session) and isAudioEnabled = true.
+    case activate(AVAudioSession)
+    /// isAudioEnabled = true only — CallKit's didActivate did not come within
+    /// 2 s (the one I-8 exception, design §6.3).
+    case enableWithoutActivation
+    /// audioSessionDidDeactivate(session) and isAudioEnabled = false.
+    case deactivate(AVAudioSession)
+    /// isAudioEnabled = false only — the call was enabled without activation.
+    case disableWithoutDeactivation
+}
+
+public protocol NativeCallKitHostDelegate: AnyObject {
+    /// Called on the plugin queue (the CXProvider delegate queue). Must not block.
+    func nativeCallKitAudio(_ step: NativeCallKitAudioStep, callId: String)
+    /// An incoming call was answered (by the user or the system). A good place
+    /// to begin one background task for the call. Plugin queue.
+    func nativeCallKitDidAnswer(callId: String)
+    /// The call ended (any cause). End the call's background task. Plugin queue.
+    func nativeCallKitCallDidEnd(callId: String)
+}
+
+/// Read from the Info.plist dictionary "NativeCallKit" (Docs/PROTOCOL.md §6).
+struct NativeCallKitConfiguration {
+    var anonymousLabel: String
+    var ringSeconds: TimeInterval
+    var ringtoneSound: String?
+    var iconTemplateImage: String?
+    var ringbackSound: String?
+    var busySound: String?
+
+    static func load(from bundle: Bundle) -> NativeCallKitConfiguration {
+        let dict = bundle.object(forInfoDictionaryKey: "NativeCallKit") as? [String: Any] ?? [:]
+        let appName = (bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+            ?? (bundle.object(forInfoDictionaryKey: "CFBundleName") as? String) ?? "App"
+        let seconds = (dict["RingSeconds"] as? NSNumber)?.doubleValue ?? 35
+        return NativeCallKitConfiguration(
+            anonymousLabel: (dict["AnonymousLabel"] as? String) ?? "\(appName) Call",
+            ringSeconds: min(max(seconds, 5), 120),
+            ringtoneSound: dict["RingtoneSound"] as? String,
+            iconTemplateImage: dict["IconTemplateImage"] as? String,
+            ringbackSound: dict["RingbackSound"] as? String,
+            busySound: dict["BusySound"] as? String
+        )
+    }
+
+    /// Fixed values (I-4): no recents, audio only, one call, generic handles.
+    func providerConfiguration() -> CXProviderConfiguration {
+        let c = CXProviderConfiguration()
+        c.supportsVideo = false
+        c.maximumCallGroups = 1
+        c.maximumCallsPerCallGroup = 1
+        c.supportedHandleTypes = [.generic]
+        c.includesCallsInRecents = false
+        if let sound = ringtoneSound { c.ringtoneSound = sound }
+        if let name = iconTemplateImage, let image = UIImage(named: name) { c.iconTemplateImageData = image.pngData() }
+        return c
+    }
+}
+
+public enum NativeCallKit {
+    /// Creates the call provider and the VoIP push registry. Call once, from
+    /// application(_:didFinishLaunchingWithOptions:), before it returns —
+    /// PushKit delivers a pending push right after (design §6.1).
+    public static func start(pushDelegate: NativeCallKitPushDelegate, hostDelegate: NativeCallKitHostDelegate) {
+        CallKitCore.start(pushDelegate: pushDelegate, hostDelegate: hostDelegate)
+    }
+}
+
+/// One per process. Every Flutter engine's plugin instance talks to it.
+final class CallKitCore {
+    private static var instance: CallKitCore?
+    private static let lock = NSLock()
+
+    static var shared: CallKitCore? {
+        lock.lock()
+        defer { lock.unlock() }
+        return instance
+    }
+
+    static func start(pushDelegate: NativeCallKitPushDelegate, hostDelegate: NativeCallKitHostDelegate) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard instance == nil else {
+            Log.error("start called twice; ignored")
+            return
+        }
+        StartupCheck.run(bundle: .main)
+        instance = CallKitCore(pushDelegate: pushDelegate, hostDelegate: hostDelegate)
+    }
+
+    let queue = DispatchQueue(label: "com.calidalab.nativecallkit.calls")
+    let controller: ProviderController
+    let push: PushController
+    private let providerAdapter: ProviderDelegateAdapter
+    private let registry: PKPushRegistry
+    private var routeObserver: NSObjectProtocol?
+
+    private init(pushDelegate: NativeCallKitPushDelegate, hostDelegate: NativeCallKitHostDelegate) {
+        let config = NativeCallKitConfiguration.load(from: .main)
+        let provider = CallKitProvider(configuration: config.providerConfiguration())
+        let hub = EventHub(queue: queue) { block in DispatchQueue.main.async(execute: block) }
+        controller = ProviderController(
+            queue: queue,
+            config: config,
+            hub: hub,
+            provider: provider,
+            callController: CallKitController(queue: queue),
+            audio: SystemAudioSession(),
+            scheduler: QueueScheduler(queue: queue),
+            tones: TonePlayer(config: config),
+            now: Date.init
+        )
+        controller.host = hostDelegate
+        push = PushController(queue: queue, controller: controller)
+        push.delegate = pushDelegate
+        providerAdapter = ProviderDelegateAdapter(controller: controller)
+        provider.provider.setDelegate(providerAdapter, queue: queue)
+        registry = PKPushRegistry(queue: queue)
+        registry.delegate = push
+        registry.desiredPushTypes = [.voIP]
+        let q = queue
+        let c = controller
+        routeObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification, object: nil, queue: nil
+        ) { _ in
+            q.async { c.routeDidChange() }
+        }
+        Log.info("started")
+    }
+}
+
+/// Loud errors for a host that cannot work (design §6.4, REQ-iOS-32, S-12).
+enum StartupCheck {
+    static func run(bundle: Bundle) {
+        let modes = bundle.object(forInfoDictionaryKey: "UIBackgroundModes") as? [String] ?? []
+        var missing: [String] = []
+        if !modes.contains("voip") { missing.append("UIBackgroundModes voip") }
+        if !modes.contains("audio") { missing.append("UIBackgroundModes audio") }
+        if bundle.object(forInfoDictionaryKey: "NSMicrophoneUsageDescription") == nil {
+            missing.append("NSMicrophoneUsageDescription")
+        }
+        guard !missing.isEmpty else { return }
+        let text = "Info.plist is missing: " + missing.joined(separator: ", ") + " — calls will not work"
+        Log.error(text)
+        assertionFailure(text)
+    }
+}

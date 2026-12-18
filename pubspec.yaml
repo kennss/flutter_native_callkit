@@ -1,0 +1,29 @@
+name: flutter_native_callkit
+description: >-
+  Native call screens for Flutter messengers: CallKit + PushKit on iOS, Jetpack core-telecom on Android.
+  One call at a time, by id; private by default; tested.
+version: 0.1.0
+repository: https://github.com/kennss/flutter_native_callkit
+publish_to: none
+
+environment:
+  sdk: ^3.11.0
+  flutter: '>=3.47.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  plugin:
+    platforms:
+      android:
+        package: com.calidalab.nativecallkit
+        pluginClass: NativeCallKitPlugin
+      ios:
+        pluginClass: NativeCallKitPlugin

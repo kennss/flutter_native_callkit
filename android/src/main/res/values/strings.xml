@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Plugin strings. An app overrides any of them with a string of the same name (Docs/PROTOCOL.md §6). -->
+<resources>
+    <string name="nck_anonymous_label">Call</string>
+    <string name="nck_channel_incoming">Incoming calls</string>
+    <string name="nck_channel_ongoing">Ongoing calls</string>
+    <string name="nck_incoming">Incoming call</string>
+    <string name="nck_ongoing">Ongoing call</string>
+    <string name="nck_ending">Ending call…</string>
+    <string name="nck_answer">Answer</string>
+    <string name="nck_decline">Decline</string>
+    <string name="nck_hang_up">Hang up</string>
+</resources>

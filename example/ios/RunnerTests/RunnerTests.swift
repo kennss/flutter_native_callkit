@@ -1,0 +1,1035 @@
+//
+// @file        RunnerTests.swift
+// @description XCTest for the iOS side of flutter_native_callkit (design §12): CallKit, the audio session,
+//              timers and tones are fakes; every case runs on the plugin queue like production. Covers the
+//              record rules (I-1, I-2), reports and refusals, ends and their causes, the setActive count
+//              (I-8), the audio pairing rule with and without didActivate, mute (I-13), speaker events,
+//              the PushKit rules of §6.1, the event hub and acknowledgements.
+// @author      Kennt Kim
+// @company     Calida Lab
+// @created     2026-12-18
+// @lastUpdated 2026-12-18 (review cases: races, push rules, audio pairing, hub)
+//
+// @functions
+//  - FakeProvider / FakeController / FakeAudio / ManualScheduler / FakeTones / FakeHost / FakePushDelegate: fakes
+//  - Harness: one ProviderController + PushController on a test queue, with the events it posted
+//  - RunnerTests: the cases
+//
+
+import AVFoundation
+import CallKit
+import XCTest
+
+@testable import flutter_native_callkit
+
+final class FakeProvider: ProviderPort {
+    var reports: [UUID] = []
+    var ended: [(UUID, CXCallEndedReason)] = []
+    var connecting: [UUID] = []
+    var connected: [UUID] = []
+    var labels: [String] = []
+    /// Answer every report with this error; nil = accepted.
+    var reportError: ((UUID) -> Error?) = { _ in nil }
+    var hold = false
+    var held: [() -> Void] = []
+
+    func reportNewIncomingCall(_ uuid: UUID, label: String, completion: @escaping (Error?) -> Void) {
+        reports.append(uuid)
+        let error = reportError(uuid)
+        if hold { held.append { completion(error) } } else { completion(error) }
+    }
+    func reportEnded(_ uuid: UUID, reason: CXCallEndedReason) { ended.append((uuid, reason)) }
+    func reportStartedConnecting(_ uuid: UUID) { connecting.append(uuid) }
+    func reportConnected(_ uuid: UUID) { connected.append(uuid) }
+    func reportLabel(_ uuid: UUID, label: String) { labels.append(label) }
+}
+
+final class FakeController: ControllerPort {
+    var actions: [CXCallAction] = []
+    var error: Error?
+    /// Called with each action before the completion, like CallKit performing it.
+    var perform: ((CXCallAction) -> Void)?
+
+    func request(_ action: CXCallAction, completion: @escaping (Error?) -> Void) {
+        actions.append(action)
+        if error == nil { perform?(action) }
+        completion(error)
+    }
+}
+
+final class FakeAudio: AudioSessionPort {
+    var session: AVAudioSession { AVAudioSession.sharedInstance() }
+    var configured = 0
+    var active: [Bool] = []
+    var speaker: [Bool] = []
+    var route: AudioRoute? = .receiver
+    var speakerError: Error?
+
+    func configureForCall() throws { configured += 1 }
+    func setActive(_ value: Bool) throws { active.append(value) }
+    func overrideSpeaker(_ on: Bool) throws {
+        if let speakerError { throw speakerError }
+        speaker.append(on)
+        route = on ? .speaker : .receiver
+    }
+    func currentRoute() -> AudioRoute? { route }
+}
+
+final class ManualScheduler: SchedulerPort {
+    final class Timer: Cancellable {
+        let at: TimeInterval
+        let block: () -> Void
+        var cancelled = false
+        init(at: TimeInterval, block: @escaping () -> Void) { self.at = at; self.block = block }
+        func cancel() { cancelled = true }
+    }
+    var now: TimeInterval = 0
+    var timers: [Timer] = []
+
+    func after(_ seconds: TimeInterval, _ block: @escaping () -> Void) -> Cancellable {
+        let t = Timer(at: now + seconds, block: block)
+        timers.append(t)
+        return t
+    }
+
+    /// Advances time and fires due timers in order.
+    func advance(_ seconds: TimeInterval) {
+        now += seconds
+        while let t = timers.filter({ !$0.cancelled && $0.at <= now }).min(by: { $0.at < $1.at }) {
+            t.cancelled = true
+            t.block()
+        }
+    }
+}
+
+final class FakeTones: TonePort {
+    var played: [CallTone] = []
+    var stops = 0
+    func play(_ tone: CallTone) { played.append(tone) }
+    func stop() { stops += 1 }
+}
+
+final class FakeHost: NativeCallKitHostDelegate {
+    var steps: [String] = []
+    var answered = 0
+    var ended = 0
+    func nativeCallKitAudio(_ step: NativeCallKitAudioStep, callId: String) {
+        switch step {
+        case .activate: steps.append("activate")
+        case .enableWithoutActivation: steps.append("enable")
+        case .deactivate: steps.append("deactivate")
+        case .disableWithoutDeactivation: steps.append("disable")
+        }
+    }
+    func nativeCallKitDidAnswer(callId: String) { answered += 1 }
+    func nativeCallKitCallDidEnd(callId: String) { ended += 1 }
+}
+
+final class FakePushDelegate: NativeCallKitPushDelegate {
+    var decision: NativeCallKitPushDecision = .reportAndFail
+    func nativeCallKitDecide(_ payload: [AnyHashable: Any]) -> NativeCallKitPushDecision { decision }
+}
+
+struct TestError: Error {}
+
+final class Harness {
+    let queue = DispatchQueue(label: "test.calls")
+    let provider = FakeProvider()
+    let calls = FakeController()
+    let audio = FakeAudio()
+    let scheduler = ManualScheduler()
+    let tones = FakeTones()
+    let host = FakeHost()
+    let pushDelegate = FakePushDelegate()
+    let controller: ProviderController
+    let push: PushController
+    var events: [[String: Any]] = []
+    let listener = UUID()
+
+    init() {
+        let config = NativeCallKitConfiguration(anonymousLabel: "Test Call", ringSeconds: 35, ringtoneSound: nil,
+                                                iconTemplateImage: nil, ringbackSound: nil, busySound: nil)
+        let hub = EventHub(queue: queue) { block in block() }
+        let scheduler = self.scheduler
+        controller = ProviderController(queue: queue, config: config, hub: hub, provider: provider,
+                                        callController: calls, audio: audio, scheduler: scheduler, tones: tones,
+                                        now: { Date(timeIntervalSince1970: scheduler.now) })
+        controller.host = host
+        push = PushController(queue: queue, controller: controller)
+        push.delegate = pushDelegate
+        calls.perform = { [unowned self] action in
+            switch action {
+            case let a as CXAnswerCallAction: _ = self.controller.performAnswer(a.callUUID)
+            case let a as CXEndCallAction: _ = self.controller.performEnd(a.callUUID)
+            case let a as CXSetMutedCallAction: _ = self.controller.performMute(a.callUUID, muted: a.isMuted)
+            case let a as CXStartCallAction: _ = self.controller.performStart(a.callUUID)
+            default: break
+            }
+        }
+        queue.sync { hub.attach(listener) { [unowned self] in self.events.append($0 as! [String: Any]) } }
+    }
+
+    /// Runs [body] on the queue, then drains what it queued.
+    func run(_ body: (ProviderController) -> Void) {
+        queue.sync { body(controller) }
+        drain()
+    }
+
+    func drain() {
+        for _ in 0..<4 { queue.sync {} }
+    }
+
+    /// Calls a Reply-taking method and returns its outcome.
+    func call(_ body: (ProviderController, @escaping Reply) -> Void) -> Result<Any?, CallKitFailure>? {
+        var out: Result<Any?, CallKitFailure>?
+        run { c in body(c) { out = $0 } }
+        return out
+    }
+
+    func kinds() -> [String] { events.map { $0["kind"] as! String } }
+
+    func advance(_ s: TimeInterval) {
+        queue.sync { scheduler.advance(s) }
+        drain()
+    }
+
+    func snapshots() -> [[String: Any]] {
+        var out: [[String: Any]] = []
+        queue.sync { out = controller.calls() }
+        return out
+    }
+}
+
+let idA = "0f1e2d3c-4b5a-4968-8776-655443322110"
+let idB = "1a2b3c4d-5e6f-4a1b-8c2d-3e4f5a6b7c8d"
+
+func failure(_ r: Result<Any?, CallKitFailure>?) -> String? {
+    if case .failure(let f)? = r { return f.code }
+    return nil
+}
+
+func succeeded(_ r: Result<Any?, CallKitFailure>?) -> Bool {
+    if case .success? = r { return true }
+    return false
+}
+
+final class RunnerTests: XCTestCase {
+    // MARK: reports (I-1, I-2)
+
+    func testReportShowsOnceAndSameIdRefreshesNothing() {
+        let h = Harness()
+        XCTAssertTrue(succeeded(h.call { $0.reportIncoming(id: idA, extra: ["pushNonce": "n"], reply: $1) }))
+        XCTAssertTrue(succeeded(h.call { $0.reportIncoming(id: idA, extra: [:], reply: $1) }))
+        XCTAssertEqual(h.provider.reports.count, 1)
+        XCTAssertEqual(h.kinds(), ["shown"])
+        let snap = h.snapshots().first!
+        XCTAssertEqual(snap["state"] as? String, "ringing")
+        XCTAssertEqual(snap["extra"] as? [String: String], ["pushNonce": "n"])
+        XCTAssertEqual(snap["seq"] as? Int, h.events[0]["seq"] as? Int)
+    }
+
+    func testAnotherIdWhileLiveIsBusyBeforeAnyReport() {
+        let h = Harness()
+        _ = h.call { $0.reportIncoming(id: idA, extra: [:], reply: $1) }
+        XCTAssertEqual(failure(h.call { $0.reportIncoming(id: idB, extra: [:], reply: $1) }), "busy")
+        XCTAssertEqual(failure(h.call { $0.startOutgoing(id: idB, label: nil, reply: $1) }), "busy")
+        XCTAssertEqual(h.provider.reports.count, 1)
+        XCTAssertTrue(h.calls.actions.isEmpty)
+    }
+
+    func testAnEndedIdDoesNotRingAgainFor35Seconds() {
+        let h = Harness()
+        // An end before the report (late invite).
+        XCTAssertTrue(succeeded(h.call { $0.endCall(id: idA, cause: .remoteEnded, reply: $1) }))
+        XCTAssertEqual(failure(h.call { $0.reportIncoming(id: idA, extra: [:], reply: $1) }), "alreadyEnded")
+        h.advance(36)
+        XCTAssertTrue(succeeded(h.call { $0.reportIncoming(id: idA, extra: [:], reply: $1) }))
+    }
+
+    func testARefusedReportKeepsARecordWithoutSystemUi() {
+        let h = Harness()
+        h.provider.reportError = { _ in TestError() }
+        XCTAssertEqual(failure(h.call { $0.reportIncoming(id: idA, extra: [:], reply: $1) }), "platformRefused")
+        XCTAssertTrue(h.events.isEmpty, "no shown for a refused report")
+        XCTAssertEqual(h.snapshots().first?["systemUi"] as? Bool, false)
+        // Answer opens the session itself (no CallKit call: I-8 does not apply).
+        XCTAssertTrue(succeeded(h.call { $0.answer(id: idA, reply: $1) }))
+        XCTAssertTrue(h.calls.actions.isEmpty)
+        XCTAssertEqual(h.audio.active, [true])
+        XCTAssertEqual(h.host.steps, ["activate"])
+        XCTAssertEqual(h.kinds(), ["answered", "audioActivated"])
+        // Mute is the record's.
+        _ = h.call { $0.setMuted(id: idA, muted: true, reply: $1) }
+        XCTAssertEqual(h.events.last?["muted"] as? Bool, true)
+        _ = h.call { $0.endCall(id: idA, cause: .endedByApp, reply: $1) }
+        XCTAssertEqual(h.host.steps, ["activate", "deactivate"])
+        XCTAssertEqual(h.audio.active, [true, false])
+        XCTAssertEqual(h.events.last?["cause"] as? String, "endedByApp")
+    }
+
+    func testAReportThatEndsWhileRunningIsEndedInCallKit() {
+        let h = Harness()
+        h.provider.hold = true
+        var out: Result<Any?, CallKitFailure>?
+        h.run { c in c.reportIncoming(id: idA, extra: [:]) { out = $0 } }
+        _ = h.call { $0.endCall(id: idA, cause: .remoteEnded, reply: $1) }
+        h.queue.sync { h.provider.held.forEach { $0() } }
+        h.drain()
+        XCTAssertEqual(failure(out), "alreadyEnded")
+        XCTAssertEqual(h.provider.ended.count, 2, "reported ended again after the report completed")
+        XCTAssertFalse(h.kinds().contains("shown"))
+    }
+
+    // MARK: answer, ends, causes (I-10)
+
+    func testCallKitAnswerAndAudioPairing() {
+        let h = Harness()
+        _ = h.call { $0.reportIncoming(id: idA, extra: [:], reply: $1) }
+        XCTAssertTrue(succeeded(h.call { $0.answer(id: idA, reply: $1) }))
+        XCTAssertTrue(h.calls.actions.first is CXAnswerCallAction)
+        XCTAssertEqual(h.audio.configured, 1)
+        XCTAssertTrue(h.audio.active.isEmpty, "no setActive under CallKit (I-8)")
+        XCTAssertEqual(h.host.answered, 1)
+        h.run { $0.didActivate(AVAudioSession.sharedInstance()) }
+        h.advance(3)
+        XCTAssertEqual(h.host.steps, ["activate"], "no fallback after didActivate")
+        h.run { $0.didDeactivate(AVAudioSession.sharedInstance()) }
+        XCTAssertEqual(h.host.steps, ["activate", "deactivate"])
+        XCTAssertEqual(h.kinds(), ["shown", "answered", "audioActivated", "routeChanged", "audioDeactivated"])
+        XCTAssertEqual(h.events[3]["route"] as? String, "receiver")
+        XCTAssertTrue(h.audio.active.isEmpty)
+    }
+
+    func testMissingDidActivateFallsBackAndALateOneIsPaired() {
+        let h = Harness()
+        _ = h.call { $0.reportIncoming(id: idA, extra: [:], reply: $1) }
+        _ = h.call { $0.answer(id: idA, reply: $1) }
+        h.advance(2)
+        XCTAssertEqual(h.host.steps, ["enable"])
+        h.run { $0.didActivate(AVAudioSession.sharedInstance()) }
+        XCTAssertEqual(h.host.steps, ["enable", "activate"])
+        h.run { $0.didDeactivate(AVAudioSession.sharedInstance()) }
+        XCTAssertEqual(h.host.steps, ["enable", "activate", "deactivate"])
+    }
+
+    func testNoDidActivateAtAllDisablesWithoutDeactivation() {
+        let h = Harness()
+        _ = h.call { $0.reportIncoming(id: idA, extra: [:], reply: $1) }
+        _ = h.call { $0.answer(id: idA, reply: $1) }
+        h.advance(2)
+        _ = h.call { $0.endCall(id: idA, cause: .endedByApp, reply: $1) }
+        h.run { $0.didDeactivate(AVAudioSession.sharedInstance()) }
+        XCTAssertEqual(h.host.steps, ["enable", "disable"])
+        XCTAssertTrue(h.audio.active.isEmpty)
+    }
+
+    func testEndCauses() {
+        // Declined while ringing.
+        var h = Harness()
+        _ = h.call { $0.reportIncoming(id: idA, extra: [:], reply: $1) }
+        h.run { _ = $0.performEnd(UUID(uuidString: idA)!) }
+        XCTAssertEqual(h.events.last?["cause"] as? String, "declinedByUser")
+        XCTAssertEqual(h.events.last?["answered"] as? Bool, false)
+        // Ended by the user after the answer; answered stays true.
+        h = Harness()
+        _ = h.call { $0.reportIncoming(id: idA, extra: [:], reply: $1) }
+        _ = h.call { $0.answer(id: idA, reply: $1) }
+        h.run { _ = $0.performEnd(UUID(uuidString: idA)!) }
+        XCTAssertEqual(h.events.last?["cause"] as? String, "endedByUser")
+        XCTAssertEqual(h.events.last?["answered"] as? Bool, true)
+        // Ended by the app through CXEndCallAction: not a user action.
+        h = Harness()
+        _ = h.call { $0.reportIncoming(id: idA, extra: [:], reply: $1) }
+        _ = h.call { $0.endCall(id: idA, cause: .endedByApp, reply: $1) }
+        XCTAssertTrue(h.calls.actions.last is CXEndCallAction)
+        XCTAssertEqual(h.events.last?["cause"] as? String, "endedByApp")
+        // Remote end reported with a reason; one end event only.
+        h = Harness()
+        _ = h.call { $0.reportIncoming(id: idA, extra: [:], reply: $1) }
+        _ = h.call { $0.endCall(id: idA, cause: .remoteEnded, reply: $1) }
+        _ = h.call { $0.endCall(id: idA, cause: .remoteEnded, reply: $1) }
+        XCTAssertEqual(h.provider.ended.map(\.1), [.remoteEnded])
+        XCTAssertEqual(h.kinds().filter { $0 == "ended" }.count, 1)
+        XCTAssertEqual(h.host.ended, 1)
+    }
+
+    func testRingTimeIsFixedAtTheReport() {
+        let h = Harness()
+        _ = h.call { $0.reportIncoming(id: idA, extra: [:], reply: $1) }
+        h.advance(20)
+        _ = h.call { $0.reportIncoming(id: idA, extra: [:], reply: $1) }
+        h.advance(15)
+        XCTAssertEqual(h.provider.ended.map(\.1), [.unanswered])
+        XCTAssertEqual(h.events.last?["cause"] as? String, "unanswered")
+    }
+
+    func testAnAnsweredCallDoesNotTimeOut() {
+        let h = Harness()
+        _ = h.call { $0.reportIncoming(id: idA, extra: [:], reply: $1) }
+        _ = h.call { $0.answer(id: idA, reply: $1) }
+        h.advance(60)
+        XCTAssertTrue(h.provider.ended.isEmpty)
+    }
+
+    func testProviderResetEndsEveryCall() {
+        let h = Harness()
+        _ = h.call { $0.reportIncoming(id: idA, extra: [:], reply: $1) }
+        h.run { $0.didReset() }
+        XCTAssertEqual(h.kinds(), ["shown", "ended", "providerReset"])
+        XCTAssertEqual(h.events[1]["cause"] as? String, "reset")
+    }
+
+    // MARK: outgoing (D-17)
+
+    func testOutgoingStartAndRefusal() {
+        var h = Harness()
+        XCTAssertTrue(succeeded(h.call { $0.startOutgoing(id: idA, label: "Peer", reply: $1) }))
+        XCTAssertTrue(h.calls.actions.first is CXStartCallAction)
+        XCTAssertEqual(h.provider.labels, ["Peer"])
+        _ = h.call { $0.reportConnecting(id: idA, reply: $1) }
+        _ = h.call { $0.reportConnected(id: idA, reply: $1) }
+        XCTAssertEqual(h.provider.connecting.count, 1)
+        XCTAssertEqual(h.provider.connected.count, 1)
+        XCTAssertEqual(h.snapshots().first?["state"] as? String, "active")
+        XCTAssertEqual(h.snapshots().first?["answered"] as? Bool, false)
+
+        h = Harness()
+        h.calls.error = TestError()
+        XCTAssertEqual(failure(h.call { $0.startOutgoing(id: idA, label: nil, reply: $1) }), "failed")
+        XCTAssertTrue(h.snapshots().isEmpty, "no record after a refused start")
+    }
+
+    // MARK: mute (I-13) and speaker
+
+    func testMuteFollowsTheActionAndAnUnchangedOneStillSendsAnEvent() {
+        let h = Harness()
+        _ = h.call { $0.reportIncoming(id: idA, extra: [:], reply: $1) }
+        _ = h.call { $0.answer(id: idA, reply: $1) }
+        h.events.removeAll()
+        _ = h.call { $0.setMuted(id: idA, muted: false, reply: $1) }
+        XCTAssertEqual(h.kinds(), ["muteChanged"])
+        XCTAssertFalse(h.calls.actions.contains { $0 is CXSetMutedCallAction })
+        _ = h.call { $0.setMuted(id: idA, muted: true, reply: $1) }
+        XCTAssertTrue(h.calls.actions.last is CXSetMutedCallAction)
+        XCTAssertEqual(h.events.last?["muted"] as? Bool, true)
+        // The lock screen's mute.
+        h.run { _ = $0.performMute(UUID(uuidString: idA)!, muted: false) }
+        XCTAssertEqual(h.events.last?["muted"] as? Bool, false)
+        let seqs = h.events.map { $0["seq"] as! Int }
+        XCTAssertEqual(seqs, seqs.sorted())
+        XCTAssertEqual(Set(seqs).count, seqs.count)
+        h.calls.error = TestError()
+        XCTAssertEqual(failure(h.call { $0.setMuted(id: idA, muted: true, reply: $1) }), "platformRefused")
+    }
+
+    func testSpeakerSendsTheRouteEvenWhenUnchanged() {
+        let h = Harness()
+        _ = h.call { $0.startOutgoing(id: idA, label: nil, reply: $1) }
+        h.events.removeAll()
+        _ = h.call { $0.setSpeaker(id: idA, on: true, reply: $1) }
+        _ = h.call { $0.setSpeaker(id: idA, on: true, reply: $1) }
+        XCTAssertEqual(h.events.map { $0["route"] as? String }, ["speaker", "speaker"])
+        XCTAssertTrue(h.audio.active.isEmpty)
+        h.audio.speakerError = TestError()
+        XCTAssertEqual(failure(h.call { $0.setSpeaker(id: idA, on: false, reply: $1) }), "platformRefused")
+    }
+
+    // MARK: tones
+
+    func testATonePlaysOnlyOnceTheSessionIsActive() {
+        let h = Harness()
+        _ = h.call { $0.startOutgoing(id: idA, label: nil, reply: $1) }
+        _ = h.call { $0.playTone(id: idA, tone: .ringback, reply: $1) }
+        XCTAssertTrue(h.tones.played.isEmpty)
+        h.run { $0.didActivate(AVAudioSession.sharedInstance()) }
+        XCTAssertEqual(h.tones.played, [.ringback])
+        _ = h.call { $0.endCall(id: idA, cause: .endedByApp, reply: $1) }
+        XCTAssertEqual(h.tones.stops, 1)
+    }
+
+    // MARK: acknowledgements and the hub (design §4.2)
+
+    func testAcknowledgeRemovesTheTombstoneAndTheHubReplaysToANewEngine() {
+        let h = Harness()
+        _ = h.call { $0.reportIncoming(id: idA, extra: [:], reply: $1) }
+        _ = h.call { $0.endCall(id: idA, cause: .remoteEnded, reply: $1) }
+        var late: [[String: Any]] = []
+        let key = UUID()
+        h.queue.sync { h.controller.hub.attach(key) { late.append($0 as! [String: Any]) } }
+        XCTAssertEqual(late.map { $0["kind"] as! String }, ["shown", "ended"])
+        h.queue.sync { h.controller.hub.detach(key) }
+        h.queue.sync { h.controller.hub.attach(key) { late.append($0 as! [String: Any]) } }
+        XCTAssertEqual(late.count, 2, "no replay of what the engine already received")
+        _ = h.call { $0.acknowledge(id: idA, kind: .ended, reply: $1) }
+        XCTAssertTrue(h.snapshots().isEmpty)
+        XCTAssertEqual(failure(h.call { $0.reportIncoming(id: idA, extra: [:], reply: $1) }), "alreadyEnded",
+                       "the recently-ended entry outlives the tombstone")
+        h.advance(36)
+        var queued = -1
+        h.queue.sync { queued = h.controller.hub.queuedCount }
+        XCTAssertEqual(queued, 0, "events of a forgotten call leave the queue (I-7)")
+    }
+
+    func testHubOverflowTellsOnlyListenersThatMissedEvents() {
+        let h = Harness()
+        var late: [[String: Any]] = []
+        h.queue.sync {
+            for i in 0..<(EventHub.capacity + 3) {
+                h.controller.hub.post(["kind": "providerReset", "count": i], id: nil, now: Date())
+            }
+            h.controller.hub.attach(UUID()) { late.append($0 as! [String: Any]) }
+        }
+        XCTAssertEqual(h.events.filter { $0["kind"] as? String == "eventsDropped" }.count, 0,
+                       "an attached listener received every event")
+        XCTAssertEqual(late.first?["kind"] as? String, "eventsDropped")
+        XCTAssertEqual(late.first?["count"] as? Int, 3)
+        XCTAssertEqual(late.count, EventHub.capacity + 1)
+    }
+
+    func testAFullyAcknowledgedCallIsNotReplayedToANewListener() {
+        let h = Harness()
+        _ = h.call { $0.reportIncoming(id: idA, extra: [:], reply: $1) }
+        _ = h.call { $0.endCall(id: idA, cause: .remoteEnded, reply: $1) }
+        _ = h.call { $0.acknowledge(id: idA, kind: .ended, reply: $1) }
+        var late: [[String: Any]] = []
+        h.queue.sync { h.controller.hub.attach(UUID()) { late.append($0 as! [String: Any]) } }
+        XCTAssertTrue(late.isEmpty, "replayed: \(late.map { $0["kind"] as? String ?? "" })")
+        XCTAssertEqual(failure(h.call { $0.reportIncoming(id: idA, extra: [:], reply: $1) }), "alreadyEnded")
+    }
+
+    func testTheVoipTokenGoesToANewListenerFirst() {
+        let h = Harness()
+        h.queue.sync { h.controller.hub.setVoipToken("ab12") }
+        var got: [[String: Any]] = []
+        h.queue.sync { h.controller.hub.attach(UUID()) { got.append($0 as! [String: Any]) } }
+        XCTAssertEqual(got.first?["token"] as? String, "ab12")
+    }
+
+    // MARK: PushKit rules (design §6.1, I-9)
+
+    private func push(_ h: Harness, mustReport: Bool = true) -> Int {
+        var completions = 0
+        h.run { _ in h.push.handle(payload: [:], mustReport: mustReport) { completions += 1 } }
+        return completions
+    }
+
+    func testPushForANewCallReportsIt() {
+        let h = Harness()
+        h.pushDelegate.decision = .report(callId: idA, extra: ["pushNonce": "n"])
+        XCTAssertEqual(push(h, mustReport: false), 1)
+        XCTAssertEqual(h.provider.reports, [UUID(uuidString: idA)!])
+        XCTAssertEqual(h.kinds(), ["shown"])
+    }
+
+    func testPushForALiveCall() {
+        let h = Harness()
+        _ = h.call { $0.reportIncoming(id: idA, extra: [:], reply: $1) }
+        h.pushDelegate.decision = .report(callId: idA, extra: [:])
+        XCTAssertEqual(push(h, mustReport: false), 1)
+        XCTAssertEqual(h.provider.reports.count, 1, "mustReport false: not reported")
+        h.provider.reportError = { _ in NSError(domain: CXErrorDomainIncomingCall, code: 2) }
+        XCTAssertEqual(push(h), 1)
+        XCTAssertEqual(h.provider.reports, [UUID(uuidString: idA)!, UUID(uuidString: idA)!], "same UUID again")
+        XCTAssertTrue(h.provider.ended.isEmpty)
+        XCTAssertEqual(h.kinds(), ["shown"])
+    }
+
+    func testPushForAnEndedCallReportsAFreshUuidAndEndsIt() {
+        let h = Harness()
+        _ = h.call { $0.endCall(id: idA, cause: .remoteEnded, reply: $1) }
+        h.pushDelegate.decision = .report(callId: idA, extra: [:])
+        XCTAssertEqual(push(h), 1)
+        XCTAssertEqual(h.provider.reports.count, 1)
+        XCTAssertNotEqual(h.provider.reports[0], UUID(uuidString: idA)!)
+        XCTAssertEqual(h.provider.ended.map(\.1), [.remoteEnded])
+        XCTAssertTrue(h.events.isEmpty)
+    }
+
+    func testPushForAnotherCallWhileOneIsAliveUsesTheLiveUuid() {
+        let h = Harness()
+        _ = h.call { $0.reportIncoming(id: idA, extra: [:], reply: $1) }
+        h.provider.reportError = { _ in NSError(domain: CXErrorDomainIncomingCall, code: 2) }
+        h.pushDelegate.decision = .report(callId: idB, extra: [:])
+        XCTAssertEqual(push(h), 1)
+        XCTAssertEqual(h.provider.reports.last, UUID(uuidString: idA)!)
+        XCTAssertEqual(h.kinds(), ["shown"], "no event for the other call")
+        XCTAssertEqual(h.snapshots().count, 1)
+    }
+
+    func testAMalformedOrLockedPushIsReportedAndEndedWithoutEvents() {
+        let h = Harness()
+        h.pushDelegate.decision = .report(callId: "NOT-A-UUID", extra: [:])
+        XCTAssertEqual(push(h), 1)
+        h.pushDelegate.decision = .reportAndFail
+        XCTAssertEqual(push(h), 1)
+        XCTAssertEqual(h.provider.reports.count, 2)
+        XCTAssertEqual(h.provider.ended.map(\.1), [.failed, .failed])
+        XCTAssertTrue(h.events.isEmpty)
+        XCTAssertTrue(h.snapshots().isEmpty)
+    }
+
+    func testCompletionWaitsForTheReport() {
+        let h = Harness()
+        h.provider.hold = true
+        h.pushDelegate.decision = .report(callId: idA, extra: [:])
+        XCTAssertEqual(push(h), 0, "not completed before CallKit answered the report")
+        var completions = 0
+        h.run { _ in h.push.handle(payload: [:], mustReport: true) { completions += 1 } }
+        h.queue.sync { h.provider.held.forEach { $0() } }
+        h.drain()
+        XCTAssertEqual(completions, 1)
+    }
+
+    // MARK: arguments
+
+    func testCallIds() {
+        XCTAssertTrue(CallIds.isValid(idA))
+        XCTAssertFalse(CallIds.isValid(idA.uppercased()))
+        XCTAssertFalse(CallIds.isValid("x"))
+        XCTAssertFalse(CallIds.isValidExtra(["": "v"]))
+        XCTAssertFalse(CallIds.isValidExtra(Dictionary(uniqueKeysWithValues: (0..<9).map { ("k\($0)", "v") })))
+        XCTAssertTrue(CallIds.isValidExtra(["pushNonce": "n"]))
+    }
+
+    func testToneSynthIsAWav() {
+        let data = ToneSynth.wav(frequency: 425, on: 0.5, off: 0.5)
+        XCTAssertEqual(String(data: data.prefix(4), encoding: .ascii), "RIFF")
+        XCTAssertNoThrow(try AVAudioPlayer(data: data))
+    }
+}
+
+
+// MARK: - Review cases (races, push rules, pairing — added by the dynamic review, 2026-12-18)
+
+final class HoldController: ControllerPort {
+    var queued: [(CXCallAction, (Error?) -> Void)] = []
+    var perform: ((CXCallAction) -> Void)?
+    /// Error returned for the request at index (by order of release); nil = accepted.
+    var requestError: ((CXCallAction) -> Error?) = { _ in nil }
+    func request(_ action: CXCallAction, completion: @escaping (Error?) -> Void) {
+        queued.append((action, completion))
+    }
+    /// CallKit: the request completes, then the provider performs the action.
+    func releaseFirst() {
+        let (a, c) = queued.removeFirst()
+        let e = requestError(a)
+        c(e)
+        if e == nil { perform?(a) }
+    }
+}
+
+final class HHarness {
+    let queue = DispatchQueue(label: "test.calls2")
+    let provider = FakeProvider()
+    let calls = HoldController()
+    let audio = FakeAudio()
+    let scheduler = ManualScheduler()
+    let tones = FakeTones()
+    let host = FakeHost()
+    let pushDelegate = FakePushDelegate()
+    let controller: ProviderController
+    let push: PushController
+    var events: [[String: Any]] = []
+
+    init() {
+        let config = NativeCallKitConfiguration(anonymousLabel: "Test Call", ringSeconds: 35, ringtoneSound: nil,
+                                                iconTemplateImage: nil, ringbackSound: nil, busySound: nil)
+        let hub = EventHub(queue: queue) { block in block() }
+        let scheduler = self.scheduler
+        controller = ProviderController(queue: queue, config: config, hub: hub, provider: provider,
+                                        callController: calls, audio: audio, scheduler: scheduler, tones: tones,
+                                        now: { Date(timeIntervalSince1970: scheduler.now) })
+        controller.host = host
+        push = PushController(queue: queue, controller: controller)
+        push.delegate = pushDelegate
+        calls.perform = { [unowned self] action in
+            switch action {
+            case let a as CXAnswerCallAction: _ = self.controller.performAnswer(a.callUUID)
+            case let a as CXEndCallAction: _ = self.controller.performEnd(a.callUUID)
+            case let a as CXSetMutedCallAction: _ = self.controller.performMute(a.callUUID, muted: a.isMuted)
+            case let a as CXStartCallAction: _ = self.controller.performStart(a.callUUID)
+            default: break
+            }
+        }
+        queue.sync { hub.attach(UUID()) { [unowned self] in self.events.append($0 as! [String: Any]) } }
+    }
+    func drain() { for _ in 0..<4 { queue.sync {} } }
+    func run(_ body: (ProviderController) -> Void) { queue.sync { body(controller) }; drain() }
+    func start(_ body: (ProviderController, @escaping Reply) -> Void) -> () -> Result<Any?, CallKitFailure>? {
+        var out: Result<Any?, CallKitFailure>?
+        run { c in body(c) { out = $0 } }
+        return { out }
+    }
+    func release() { queue.sync { calls.releaseFirst() }; drain() }
+    func kinds() -> [String] { events.map { $0["kind"] as! String } }
+}
+
+final class DynamicReviewTests: XCTestCase {
+    private func endedCount(_ h: Harness) -> Int { h.kinds().filter { $0 == "ended" }.count }
+
+    // §6.3 pairing: every enable is paired with one disable.
+    func testFallbackEnableIsUndoneWhenTheCallEndsWithoutSessionCallbacks() {
+        let h = Harness()
+        _ = h.call { $0.reportIncoming(id: idA, extra: [:], reply: $1) }
+        _ = h.call { $0.answer(id: idA, reply: $1) }
+        h.advance(2)
+        XCTAssertEqual(h.host.steps, ["enable"])
+        _ = h.call { $0.endCall(id: idA, cause: .remoteEnded, reply: $1) }
+        h.advance(40)
+        XCTAssertEqual(h.host.steps, ["enable", "disable"], "isAudioEnabled left true after the call ended")
+    }
+
+    func testFallbackOfOneCallIsPairedBeforeTheNextCallActivates() {
+        let h = Harness()
+        _ = h.call { $0.reportIncoming(id: idA, extra: [:], reply: $1) }
+        _ = h.call { $0.answer(id: idA, reply: $1) }
+        h.advance(2)
+        _ = h.call { $0.endCall(id: idA, cause: .remoteEnded, reply: $1) }
+        _ = h.call { $0.reportIncoming(id: idB, extra: [:], reply: $1) }
+        _ = h.call { $0.answer(id: idB, reply: $1) }
+        h.run { $0.didActivate(AVAudioSession.sharedInstance()) }
+        h.run { $0.didDeactivate(AVAudioSession.sharedInstance()) }
+        XCTAssertEqual(h.host.steps, ["enable", "disable", "activate", "deactivate"])
+    }
+
+    // PLAUSIBLE: CallKit keeps the session for a call that starts before the previous one's didDeactivate.
+    func testAnActivationIsNotOverwrittenByTheNextCallsFallback() {
+        let h = Harness()
+        _ = h.call { $0.reportIncoming(id: idA, extra: [:], reply: $1) }
+        _ = h.call { $0.answer(id: idA, reply: $1) }
+        h.run { $0.didActivate(AVAudioSession.sharedInstance()) }
+        _ = h.call { $0.endCall(id: idA, cause: .remoteEnded, reply: $1) }
+        _ = h.call { $0.reportIncoming(id: idB, extra: [:], reply: $1) }
+        _ = h.call { $0.answer(id: idB, reply: $1) }
+        h.advance(2)
+        h.run { $0.didDeactivate(AVAudioSession.sharedInstance()) }
+        XCTAssertEqual(h.host.steps.filter { $0 == "activate" }.count, h.host.steps.filter { $0 == "deactivate" }.count,
+                       "steps \(h.host.steps)")
+    }
+
+    func testResetAfterTheFallbackDisables() {
+        let h = Harness()
+        _ = h.call { $0.reportIncoming(id: idA, extra: [:], reply: $1) }
+        _ = h.call { $0.answer(id: idA, reply: $1) }
+        h.advance(2)
+        h.run { $0.didReset() }
+        XCTAssertEqual(h.host.steps, ["enable", "disable"])
+        XCTAssertEqual(endedCount(h), 1)
+    }
+
+    func testTimersAfterAnEndDoNothing() {
+        let h = Harness()
+        _ = h.call { $0.reportIncoming(id: idA, extra: [:], reply: $1) }
+        _ = h.call { $0.answer(id: idA, reply: $1) }
+        _ = h.call { $0.endCall(id: idA, cause: .remoteEnded, reply: $1) }
+        h.advance(40)
+        XCTAssertTrue(h.host.steps.isEmpty)
+        XCTAssertEqual(endedCount(h), 1)
+        XCTAssertEqual(h.provider.ended.count, 1)
+    }
+
+    // Races with a CallKit that performs later.
+    func testMuteThenUnmuteInOneTickEndsUnmuted() {
+        let h = HHarness()
+        _ = h.start { $0.reportIncoming(id: idA, extra: [:], reply: $1) }
+        let ans = h.start { $0.answer(id: idA, reply: $1) }
+        h.release()
+        XCTAssertNotNil(ans())
+        let m1 = h.start { $0.setMuted(id: idA, muted: true, reply: $1) }
+        let m2 = h.start { $0.setMuted(id: idA, muted: false, reply: $1) }
+        while !h.calls.queued.isEmpty { h.release() }
+        XCTAssertNotNil(m1()); XCTAssertNotNil(m2())
+        var muted: Bool?
+        h.queue.sync { muted = h.controller.store.live(idA)?.muted }
+        XCTAssertEqual(muted, false, "the user's last request was unmute; events \(h.events.compactMap { $0["muted"] as? Bool })")
+    }
+
+    func testAnswerThenRemoteEndInOneTick() {
+        let h = HHarness()
+        _ = h.start { $0.reportIncoming(id: idA, extra: [:], reply: $1) }
+        let ans = h.start { $0.answer(id: idA, reply: $1) }
+        let end = h.start { $0.endCall(id: idA, cause: .remoteEnded, reply: $1) }
+        h.release()
+        h.queue.sync { h.scheduler.advance(3) }
+        XCTAssertNotNil(ans()); XCTAssertNotNil(end())
+        XCTAssertEqual(h.kinds(), ["shown", "ended"])
+        XCTAssertEqual(h.host.answered, 0)
+        XCTAssertTrue(h.host.steps.isEmpty)
+    }
+
+    func testAnswerTwiceInOneTickIsIdempotent() {
+        let h = HHarness()
+        _ = h.start { $0.reportIncoming(id: idA, extra: [:], reply: $1) }
+        let a1 = h.start { $0.answer(id: idA, reply: $1) }
+        let a2 = h.start { $0.answer(id: idA, reply: $1) }
+        XCTAssertEqual(h.calls.queued.count, 1, "two CXAnswerCallAction requests for one call")
+        // PLAUSIBLE: CallKit refuses a second answer transaction for a call already being answered.
+        var n = 0
+        h.calls.requestError = { _ in n += 1; return n > 1 ? NSError(domain: CXErrorDomainRequestTransaction, code: 6) : nil }
+        while !h.calls.queued.isEmpty { h.release() }
+        XCTAssertTrue(succeeded(a1()))
+        XCTAssertTrue(succeeded(a2()), "second answer: \(String(describing: failure(a2())))")
+        XCTAssertEqual(h.kinds().filter { $0 == "answered" }.count, 1)
+    }
+
+    func testEndOfAnOutgoingCallWhileItsStartIsPending() {
+        let h = HHarness()
+        let s = h.start { $0.startOutgoing(id: idA, label: nil, reply: $1) }
+        let e = h.start { $0.endCall(id: idA, cause: .remoteEnded, reply: $1) }
+        h.release()
+        XCTAssertEqual(failure(s()), "alreadyEnded")
+        XCTAssertTrue(succeeded(e()))
+        XCTAssertEqual(h.kinds().filter { $0 == "ended" }.count, 1)
+    }
+
+    func testSeqRisesStrictlyAndTheTombstoneMatches() {
+        let h = Harness()
+        _ = h.call { $0.reportIncoming(id: idA, extra: [:], reply: $1) }
+        _ = h.call { $0.answer(id: idA, reply: $1) }
+        h.run { $0.didActivate(AVAudioSession.sharedInstance()) }
+        _ = h.call { $0.setMuted(id: idA, muted: true, reply: $1) }
+        _ = h.call { $0.setMuted(id: idA, muted: true, reply: $1) }
+        _ = h.call { $0.setSpeaker(id: idA, on: true, reply: $1) }
+        _ = h.call { $0.setSpeaker(id: idA, on: true, reply: $1) }
+        h.audio.route = .bluetooth
+        h.run { $0.routeDidChange() }
+        _ = h.call { $0.reportConnected(id: idA, reply: $1) }
+        h.run { _ = $0.performMute(UUID(uuidString: idA)!, muted: false) }
+        _ = h.call { $0.endCall(id: idA, cause: .remoteEnded, reply: $1) }
+        h.run { $0.didDeactivate(AVAudioSession.sharedInstance()) }
+        let seqs = h.events.compactMap { $0["seq"] as? Int }
+        XCTAssertEqual(seqs, Array(Set(seqs)).sorted())
+        XCTAssertEqual(h.snapshots().first?["seq"] as? Int, seqs.last)
+        XCTAssertEqual(endedCount(h), 1)
+    }
+
+    // Push rules (design §6.1).
+    private func push(_ h: Harness, mustReport: Bool) -> Int {
+        var completions = 0
+        h.run { _ in h.push.handle(payload: [:], mustReport: mustReport) { completions += 1 } }
+        return completions
+    }
+
+    func testPushRule2ForACallCallKitRefusedEndsAFreshReport() {
+        let h = Harness()
+        h.provider.reportError = { _ in TestError() }
+        _ = h.call { $0.reportIncoming(id: idA, extra: [:], reply: $1) }
+        h.provider.reportError = { _ in nil }
+        h.pushDelegate.decision = .report(callId: idA, extra: [:])
+        XCTAssertEqual(push(h, mustReport: false), 1)
+        XCTAssertEqual(h.provider.reports.count, 1)
+        XCTAssertEqual(push(h, mustReport: true), 1)
+        XCTAssertEqual(h.provider.reports.count, 2)
+        XCTAssertNotEqual(h.provider.reports[1], UUID(uuidString: idA)!)
+        XCTAssertEqual(h.provider.ended.map(\.1), [.remoteEnded])
+        XCTAssertTrue(h.events.isEmpty)
+        XCTAssertEqual(h.snapshots().first?["systemUi"] as? Bool, false)
+    }
+
+    func testPushRules2aAnd3WithMustReportFalseReportNothing() {
+        let h = Harness()
+        _ = h.call { $0.endCall(id: idA, cause: .remoteEnded, reply: $1) }
+        h.pushDelegate.decision = .report(callId: idA, extra: [:])
+        XCTAssertEqual(push(h, mustReport: false), 1)
+        _ = h.call { $0.reportIncoming(id: idB, extra: [:], reply: $1) }
+        let reports = h.provider.reports.count
+        h.pushDelegate.decision = .report(callId: "2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e", extra: [:])
+        XCTAssertEqual(push(h, mustReport: false), 1)
+        h.pushDelegate.decision = .reportAndFail
+        XCTAssertEqual(push(h, mustReport: false), 1)
+        XCTAssertEqual(h.provider.reports.count, reports)
+        XCTAssertEqual(h.kinds(), ["shown"])
+    }
+
+    func testPushWithNoDelegateIsReportedAndEnded() {
+        let h = Harness()
+        h.push.delegate = nil
+        XCTAssertEqual(push(h, mustReport: true), 1)
+        XCTAssertEqual(h.provider.ended.map(\.1), [.failed])
+        XCTAssertTrue(h.events.isEmpty)
+    }
+
+    // Rule 3 when the live call has no CallKit UI: there is no UUID to report
+    // again, so a fresh one is reported and ended; the V3 call is untouched.
+    func testPushRule3WhileTheLiveCallHasNoSystemUi() {
+        let h = Harness()
+        h.provider.reportError = { _ in TestError() }
+        _ = h.call { $0.reportIncoming(id: idA, extra: [:], reply: $1) }
+        h.provider.reportError = { _ in nil }
+        h.pushDelegate.decision = .report(callId: idB, extra: [:])
+        XCTAssertEqual(push(h, mustReport: true), 1)
+        XCTAssertNotEqual(h.provider.reports.last, UUID(uuidString: idA)!)
+        XCTAssertEqual(h.provider.ended.map(\.1), [.failed])
+        XCTAssertEqual(h.snapshots().first?["state"] as? String, "ringing")
+    }
+
+    // Rule 4 refused: no app code asked for the call, so nothing would ring it —
+    // it ends as failed (one ended event) and the id is not reported again.
+    func testPushRule4RefusedByCallKitCompletesAndEndsTheCall() {
+        let h = Harness()
+        h.provider.reportError = { _ in TestError() }
+        h.pushDelegate.decision = .report(callId: idA, extra: [:])
+        XCTAssertEqual(push(h, mustReport: true), 1)
+        XCTAssertEqual(h.kinds(), ["ended"])
+        XCTAssertEqual(h.events.first?["cause"] as? String, "failed")
+        XCTAssertEqual(h.snapshots().first?["systemUi"] as? Bool, false)
+        XCTAssertEqual(failure(h.call { $0.reportIncoming(id: idA, extra: [:], reply: $1) }), "alreadyEnded")
+    }
+
+    // Focus / block list: the user is not to be disturbed — the call ends as
+    // unanswered on either path, nothing rings in the app.
+    func testAFilteredReportEndsUnanswered() {
+        let h = Harness()
+        h.provider.reportError = { _ in
+            NSError(domain: CXErrorDomainIncomingCall,
+                    code: CXErrorCodeIncomingCallError.Code.filteredByDoNotDisturb.rawValue)
+        }
+        XCTAssertEqual(failure(h.call { $0.reportIncoming(id: idA, extra: [:], reply: $1) }), "platformRefused")
+        XCTAssertEqual(h.kinds(), ["ended"])
+        XCTAssertEqual(h.events.first?["cause"] as? String, "unanswered")
+    }
+
+    func testAReportCallKitAlreadyKnowsEndsFailed() {
+        let h = Harness()
+        h.provider.reportError = { _ in
+            NSError(domain: CXErrorDomainIncomingCall,
+                    code: CXErrorCodeIncomingCallError.Code.callUUIDAlreadyExists.rawValue)
+        }
+        _ = h.call { $0.reportIncoming(id: idA, extra: [:], reply: $1) }
+        XCTAssertEqual(h.events.first?["cause"] as? String, "failed")
+    }
+
+    func testADuplicateReportWhileTheFirstIsPendingGetsTheSameResult() {
+        let h = HHarness()
+        h.provider.hold = true
+        h.provider.reportError = { _ in TestError() }
+        let r1 = h.start { $0.reportIncoming(id: idA, extra: [:], reply: $1) }
+        let r2 = h.start { $0.reportIncoming(id: idA, extra: [:], reply: $1) }
+        XCTAssertNil(r2(), "answered before CallKit did")
+        h.queue.sync {
+            h.provider.held.forEach { $0() }
+            h.provider.held.removeAll()
+        }
+        h.drain()
+        XCTAssertEqual(failure(r1()), "platformRefused")
+        XCTAssertEqual(failure(r2()), "platformRefused")
+    }
+
+    // Hub (design §4.2).
+    func testAnIdlessEventLeavesTheQueueAfter35Seconds() {
+        let h = Harness()
+        h.run { $0.didReset() }
+        h.advance(100)
+        var late: [[String: Any]] = []
+        h.queue.sync { h.controller.hub.attach(UUID()) { late.append($0 as! [String: Any]) } }
+        XCTAssertTrue(late.isEmpty, "replayed: \(late.map { $0["kind"] as! String })")
+    }
+
+    func testALateListenerLearnsThatEventsWereDropped() {
+        let q = DispatchQueue(label: "hub")
+        let hub = EventHub(queue: q) { $0() }
+        var late: [[String: Any]] = []
+        q.sync {
+            for i in 0..<(EventHub.capacity + 5) {
+                hub.post(["kind": "muteChanged", "id": idA, "seq": i + 2, "muted": false], id: idA, now: Date())
+            }
+            hub.attach(UUID()) { late.append($0 as! [String: Any]) }
+        }
+        XCTAssertTrue(late.contains { $0["kind"] as? String == "eventsDropped" })
+    }
+
+    func testReportOfALiveOutgoingIdIsNotAnIncomingCall() {
+        let h = Harness()
+        _ = h.call { $0.startOutgoing(id: idA, label: nil, reply: $1) }
+        let r = h.call { $0.reportIncoming(id: idA, extra: ["pushNonce": "n"], reply: $1) }
+        XCTAssertNotNil(failure(r), "reportIncoming of a live outgoing id answered success")
+    }
+
+    func testAcknowledgementsBeforeAndAfterExpiry() {
+        let h = Harness()
+        _ = h.call { $0.reportIncoming(id: idA, extra: [:], reply: $1) }
+        _ = h.call { $0.answer(id: idA, reply: $1) }
+        XCTAssertTrue(succeeded(h.call { $0.acknowledge(id: idA, kind: .answered, reply: $1) }))
+        _ = h.call { $0.endCall(id: idA, cause: .remoteEnded, reply: $1) }
+        XCTAssertEqual(h.snapshots().first?["pendingAcks"] as? [String], ["ended"])
+        h.advance(40)
+        XCTAssertTrue(succeeded(h.call { $0.acknowledge(id: idA, kind: .ended, reply: $1) }))
+        XCTAssertTrue(h.snapshots().isEmpty)
+    }
+}
+
+/// The hub keeps a call's events while it has a record or a tombstone (second dynamic review, 2026-12-18).
+final class HubPurgeTests: XCTestCase {
+    /// A listener attached now; the harness hub delivers inline, so the list is complete on return.
+    private func attachLate(_ h: Harness) -> [[String: Any]] {
+        var late: [[String: Any]] = []
+        h.queue.sync { h.controller.hub.attach(UUID()) { late.append($0 as! [String: Any]) } }
+        return late
+    }
+
+    func testAnEndAckedBeforeTheAnswerAckStillReplaysTheCall() {
+        let h = Harness()
+        _ = h.call { $0.reportIncoming(id: idA, extra: [:], reply: $1) }
+        _ = h.call { $0.answer(id: idA, reply: $1) }
+        _ = h.call { $0.endCall(id: idA, cause: .remoteEnded, reply: $1) }
+        _ = h.call { $0.acknowledge(id: idA, kind: .ended, reply: $1) }
+        XCTAssertEqual(attachLate(h).map { $0["kind"] as! String }, ["shown", "answered", "ended"])
+        _ = h.call { $0.acknowledge(id: idA, kind: .answered, reply: $1) }
+        XCTAssertTrue(attachLate(h).isEmpty)
+    }
+
+    func testTheAckOfOneCallKeepsTheNextCallsEvents() {
+        let h = Harness()
+        _ = h.call { $0.reportIncoming(id: idA, extra: [:], reply: $1) }
+        _ = h.call { $0.endCall(id: idA, cause: .remoteEnded, reply: $1) }
+        _ = h.call { $0.reportIncoming(id: idB, extra: [:], reply: $1) }
+        _ = h.call { $0.acknowledge(id: idA, kind: .ended, reply: $1) }
+        let late = attachLate(h)
+        XCTAssertEqual(late.map { $0["kind"] as! String }, ["shown"])
+        XCTAssertEqual(late.first?["id"] as? String, idB)
+    }
+
+    func testDroppedEventsCountOnlyForCallsStillKnown() {
+        let h = Harness()
+        h.provider.reportError = { _ in TestError() }
+        _ = h.call { $0.reportIncoming(id: idA, extra: [:], reply: $1) }
+        for _ in 0..<(EventHub.capacity + 5) { _ = h.call { $0.setMuted(id: idA, muted: true, reply: $1) } }
+        _ = h.call { $0.endCall(id: idA, cause: .endedByApp, reply: $1) }
+        XCTAssertEqual(attachLate(h).first?["kind"] as? String, "eventsDropped")
+        _ = h.call { $0.acknowledge(id: idA, kind: .ended, reply: $1) }
+        XCTAssertTrue(attachLate(h).isEmpty, "nothing, not even eventsDropped, for a handled call")
+        var queued = -1
+        h.queue.sync { queued = h.controller.hub.queuedCount }
+        XCTAssertEqual(queued, 0)
+    }
+
+    func testAListenerAttachedThroughoutKeepsReceivingAfterPurges() {
+        let h = Harness()
+        _ = h.call { $0.reportIncoming(id: idA, extra: [:], reply: $1) }
+        _ = h.call { $0.endCall(id: idA, cause: .remoteEnded, reply: $1) }
+        _ = h.call { $0.acknowledge(id: idA, kind: .ended, reply: $1) }
+        _ = h.call { $0.reportIncoming(id: idB, extra: [:], reply: $1) }
+        _ = h.call { $0.endCall(id: idB, cause: .remoteEnded, reply: $1) }
+        XCTAssertEqual(h.kinds(), ["shown", "ended", "shown", "ended"])
+    }
+
+    func testAProviderResetAckedLeavesOnlyTheIdlessEvent() {
+        let h = Harness()
+        _ = h.call { $0.reportIncoming(id: idA, extra: [:], reply: $1) }
+        h.run { $0.didReset() }
+        _ = h.call { $0.acknowledge(id: idA, kind: .ended, reply: $1) }
+        XCTAssertEqual(attachLate(h).map { $0["kind"] as! String }, ["providerReset"])
+        h.advance(36)
+        XCTAssertTrue(attachLate(h).isEmpty)
+    }
+
+    func testATimedOutActionOfAHandledCallIsNotReplayed() {
+        let h = Harness()
+        _ = h.call { $0.reportIncoming(id: idA, extra: [:], reply: $1) }
+        _ = h.call { $0.endCall(id: idA, cause: .remoteEnded, reply: $1) }
+        _ = h.call { $0.acknowledge(id: idA, kind: .ended, reply: $1) }
+        h.run { $0.timedOut(UUID(uuidString: idA)!, action: "end") }
+        let late = attachLate(h)
+        XCTAssertTrue(late.isEmpty, "replayed: \(late.map { $0["kind"] as? String ?? "" })")
+    }
+}

@@ -1,0 +1,26 @@
+name: S12Probe
+options:
+  bundleIdPrefix: com.calidalab.nativecallkit
+  deploymentTarget:
+    iOS: "16.6"
+targets:
+  S12Probe:
+    type: application
+    platform: iOS
+    sources: [Sources]
+    info:
+      path: Sources/Info.plist
+      properties:
+        CFBundleDisplayName: S12 Probe
+        UILaunchScreen: {}
+        NSMicrophoneUsageDescription: "Probe for CallKit ringtone behaviour."
+        UIBackgroundModes: [voip, audio]
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.calidalab.nativecallkit.s12probe
+        DEVELOPMENT_TEAM: 8677QL77VJ
+        CODE_SIGN_STYLE: Automatic
+        GENERATE_INFOPLIST_FILE: NO
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1"

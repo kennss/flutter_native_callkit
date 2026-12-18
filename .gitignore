@@ -28,3 +28,9 @@ local.properties
 **/ios/Flutter/Generated.xcconfig
 **/ios/Flutter/flutter_export_environment.sh
 xcuserdata/
+
+# Plugin build outputs
+**/android/.cxx/
+**/ios/Flutter/ephemeral/
+.build/
+.swiftpm/

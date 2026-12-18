@@ -1,0 +1,46 @@
+# CI for flutter_native_callkit: conventions, Dart analyze/format/test, Android unit tests,
+# iOS XCTest on a simulator, and no attribution trailers in the pushed commits.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  checks:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: No attribution trailers
+        run: |
+          base=${{ github.event.before }}
+          if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ]; then base=$(git rev-list --max-parents=0 HEAD); fi
+          if git log --format=%B "$base..HEAD" | grep -inE '^co-authored-by:'; then exit 1; fi
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: 3.47.9
+          channel: stable
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Conventions
+        run: bash scripts/check_conventions.sh
+      - name: Dart
+        run: |
+          flutter pub get
+          (cd example && flutter pub get)
+          dart format --line-length 120 --output=none --set-exit-if-changed lib test example/lib
+          flutter analyze --fatal-infos --fatal-warnings
+          flutter test
+      - name: Android unit tests
+        run: |
+          (cd example && flutter build apk --debug --android-skip-build-dependency-validation)
+          (cd example/android && ./gradlew :flutter_native_callkit:testDebugUnitTest)
+      - name: iOS XCTest
+        run: |
+          (cd example && flutter build ios --simulator --debug)
+          (cd example/ios && xcodebuild test -workspace Runner.xcworkspace -scheme Runner -destination 'platform=iOS Simulator,name=iPhone 16 Pro')

@@ -1,0 +1,248 @@
+/**
+ * @file        CallKitCore.kt
+ * @description The process-wide core on Android: one CallController shared by every Flutter engine (the FCM
+ *              background engine and the main one), the live platform ports, the host tracker, and the
+ *              public native API for the host activity (design §5, §7.3, §7.4).
+ * @author      Kennt Kim
+ * @company     Calida Lab
+ * @created     2026-12-18
+ * @lastUpdated 2026-12-18 (second review: several hosts, a finishing host is gone, queued starts follow the end,
+ *              a plain notification when no foreground service is possible)
+ *
+ * @functions
+ *  - CallKitCore.get(context): the process core (created on first use with the application context)
+ *  - NativeCallKit.registerHost(activity): the activity that hosts the main engine
+ *  - NativeCallKit.acceptGrant(context): the lock-screen grant the host follows
+ *  - AndroidPlatform: PlatformPort on CallService, CallNotifications and the Activities
+ *  - HandlerScheduler / SystemAudio: SchedulerPort and AudioPort on Android
+ */
+
+package com.calidalab.nativecallkit
+
+import android.app.Activity
+import android.app.Application
+import android.app.NotificationManager
+import android.content.Context
+import android.content.Intent
+import android.media.AudioManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.provider.Settings
+import java.lang.ref.WeakReference
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+
+/** The native API for the host app (Docs/PROTOCOL.md §7). */
+object NativeCallKit {
+    /** Call from the host activity's onCreate: it hosts the main Flutter engine (design §7.4). */
+    @JvmStatic
+    fun registerHost(activity: Activity) {
+        CallKitCore.get(activity).tracker.register(activity)
+    }
+
+    /** The lock-screen grant (design §7.3): show over the keyguard only while it is not NONE. */
+    @JvmStatic
+    fun acceptGrant(context: Context): AcceptGrant = CallKitCore.get(context).controller.grant
+}
+
+class CallKitCore private constructor(context: Context) {
+    companion object {
+        @Volatile
+        private var instance: CallKitCore? = null
+
+        fun get(context: Context): CallKitCore {
+            instance?.let { return it }
+            synchronized(this) {
+                instance?.let { return it }
+                return CallKitCore(context.applicationContext).also { instance = it }
+            }
+        }
+    }
+
+    val app: Context = context
+    val config = CallKitConfig.load(context)
+    val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    val tracker = HostTracker()
+    val controller: CallController
+
+    init {
+        CallNotifications.channels(context)
+        controller = CallController(
+            config = config,
+            anonymousLabel = context.getString(R.string.nck_anonymous_label),
+            telecom = CoreTelecom(context, scope),
+            platform = AndroidPlatform(context, config) { tracker.alive },
+            ringer = Ringer(context, config),
+            tones = TonePlayer(context, config),
+            audio = SystemAudio(context),
+            scheduler = HandlerScheduler(),
+            scope = scope,
+            clock = SystemClock::elapsedRealtime,
+        )
+        tracker.controller = controller
+        (context as Application).registerActivityLifecycleCallbacks(tracker)
+        controller.registerIfIdle()
+    }
+}
+
+/**
+ * Follows the host activities (registerHost) through their lifecycle. More than
+ * one host may exist at a time; a finishing host counts as gone, since its
+ * engine is being torn down (design §7.4).
+ */
+class HostTracker : Application.ActivityLifecycleCallbacks {
+    var controller: CallController? = null
+    private val hosts = ArrayList<WeakReference<Activity>>()
+    private val resumedHosts = ArrayList<WeakReference<Activity>>()
+
+    /** A host activity exists and is not finishing (its engine is attached). */
+    val alive: Boolean get() = hosts.any { usable(it.get()) }
+
+    private fun usable(a: Activity?) = a != null && !a.isFinishing
+
+    private fun isHost(a: Activity) = hosts.any { it.get() === a }
+
+    fun register(activity: Activity) {
+        if (!isHost(activity)) hosts.add(WeakReference(activity))
+        update()
+    }
+
+    /** Recomputes the host state; the notification is rebuilt when "alive" flips. */
+    private fun update() {
+        hosts.removeAll { !usable(it.get()) }
+        resumedHosts.removeAll { r -> r.get().let { !usable(it) || (it != null && !isHost(it)) } }
+        val c = controller ?: return
+        val wasAlive = c.host.alive
+        c.host.alive = hosts.isNotEmpty()
+        c.host.resumed = resumedHosts.isNotEmpty()
+        // The notification's decline goes to the service with an engine, else
+        // to the Activity that wakes one (design §7.4).
+        if (wasAlive != c.host.alive) c.onHostChanged()
+    }
+
+    override fun onActivityResumed(activity: Activity) {
+        if (!isHost(activity)) return
+        if (resumedHosts.none { it.get() === activity }) resumedHosts.add(WeakReference(activity))
+        update()
+        controller?.onHostResumed()
+    }
+
+    override fun onActivityPaused(activity: Activity) {
+        if (!isHost(activity)) return
+        resumedHosts.removeAll { it.get() === activity }
+        update()
+    }
+
+    override fun onActivityStopped(activity: Activity) {
+        if (isHost(activity)) update()
+    }
+
+    override fun onActivityDestroyed(activity: Activity) {
+        if (!isHost(activity)) return
+        hosts.removeAll { it.get() === activity }
+        resumedHosts.removeAll { it.get() === activity }
+        update()
+    }
+
+    override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
+    override fun onActivityStarted(activity: Activity) = Unit
+    override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
+}
+
+class AndroidPlatform(
+    private val context: Context,
+    private val config: CallKitConfig,
+    private val hostAlive: () -> Boolean,
+) : PlatformPort {
+    private val nm = context.getSystemService(NotificationManager::class.java)
+
+    override fun foreground(r: CallRecord, kind: NotificationKind, mic: Boolean, onMic: (Boolean) -> Unit) {
+        val alive = hostAlive()
+        // No engine: a service decline the shade may still show would end the
+        // call with nobody to tell the caller (design §7.4).
+        if (!alive) CallNotifications.cancelServiceEnd(context, r.notificationId)
+        val n = CallNotifications.build(context, config, r.id, r.notificationId, kind, alive)
+        val request = ForegroundRequest(r.notificationId, n, mic) {
+            CallNotifications.build(context, config, r.id, r.notificationId, kind, alive, callStyle = false)
+        }
+        CallService.request(context, request, onMic)
+    }
+
+    override fun ending(t: Tombstone) {
+        val n = CallNotifications.build(context, config, t.id, t.notificationId, NotificationKind.ENDING, false)
+        // A start still on its way would post the ringing notification over it.
+        CallService.replacePending(t.notificationId, n)
+        nm.notify(t.notificationId, n)
+    }
+
+    override fun cancel(notificationId: Int) {
+        CallService.dropPending(notificationId)
+        nm.cancel(notificationId)
+        CallNotifications.cancelIntents(context, notificationId)
+    }
+
+    override fun stopForeground() {
+        CallService.stop()
+    }
+
+    override fun launchHost(): Boolean {
+        val intent = context.packageManager.getLaunchIntentForPackage(context.packageName) ?: return false
+        return try {
+            context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            true
+        } catch (e: Exception) {
+            Diag.error("host not opened: ${e.javaClass.simpleName}")
+            false
+        }
+    }
+
+    override fun openIncomingScreen(): Boolean = try {
+        context.startActivity(Intent(context, IncomingCallActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        true
+    } catch (e: Exception) {
+        Diag.error("incoming screen not opened: ${e.javaClass.simpleName}")
+        false
+    }
+
+    override fun canUseFullScreenIntent(): Boolean =
+        Build.VERSION.SDK_INT < 34 || nm.canUseFullScreenIntent()
+
+    override fun openFullScreenIntentSettings(): Boolean {
+        val intent = if (Build.VERSION.SDK_INT >= 34) {
+            Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT, Uri.parse("package:" + context.packageName))
+        } else {
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + context.packageName))
+        }
+        return try {
+            context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            true
+        } catch (e: Exception) {
+            false
+        }
+    }
+}
+
+class HandlerScheduler : SchedulerPort {
+    private val handler = Handler(Looper.getMainLooper())
+
+    override fun after(ms: Long, block: () -> Unit): Cancellable {
+        val r = Runnable(block)
+        handler.postDelayed(r, ms)
+        return Cancellable { handler.removeCallbacks(r) }
+    }
+}
+
+class SystemAudio(context: Context) : AudioPort {
+    private val am = context.getSystemService(AudioManager::class.java)
+
+    override fun isMicrophoneMute(): Boolean = am.isMicrophoneMute
+
+    override fun unmuteMicrophone() {
+        am.isMicrophoneMute = false
+    }
+}

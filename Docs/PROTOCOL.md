@@ -1,0 +1,210 @@
+# flutter_native_callkit — wire protocol and record rules
+
+Status: normative for 0.1.0, matches the code as of 2026-12-18. The design behind it is
+`SnowChat-voip/Documentation/TO-DO/2026-12-18-native-callkit-design.md` (6th revision, Korean);
+section numbers below (§n) refer to it. When this file and the design disagree, stop and ask the owner.
+
+## 1. Channels
+
+| Channel | Name | Notes |
+|---|---|---|
+| Method | `flutter_native_callkit/methods` | One per engine. Every call is answered **exactly once**. |
+| Event | `flutter_native_callkit/events` | One per engine. Native keeps one process-wide hub (§4.2). |
+
+Errors are `FlutterError` / `result.error(code, message, null)` with `code` one of:
+`invalidId, busy, alreadyEnded, unknownCall, platformRefused, unsupported, failed`.
+`message` is a fixed English text; it never holds an id, a name, extra values or a token (I-6).
+
+Ids: lowercase UUID, `^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`. Native checks again;
+a bad id is `invalidId`, never a crash (I-3). Limits (native checks too, `invalidId` when exceeded):
+extra ≤ 8 entries, key 1…64 chars, value ≤ 256 chars; label ≤ 128 chars.
+
+## 2. Methods
+
+| Method | Arguments | Result | iOS | Android |
+|---|---|---|---|---|
+| `reportIncoming` | id, extra: {String:String} | null | §6.1 (non-PushKit paths: CXProvider.reportNewIncomingCall). CallKit refusal → `platformRefused`; the record: Focus / block list filtered → ended `unanswered`; UUID already known → ended `failed`; any other refusal → kept with systemUi=false (V3, §5). A PushKit report CallKit refuses ends `failed` unless filtered | §7.1 addCall incoming + ringing UI; Telecom refusal → `failed`, no record, no event |
+| `startOutgoing` | id, label: String? | null | CXStartCallAction; refused → `failed`, no record (D-17) | addCall outgoing; refused → `failed`, no record (F5-12) |
+| `reportConnecting` | id | null | reportOutgoingCall(startedConnectingAt) for outgoing; state → connecting | state → connecting (no Telecom call) |
+| `reportConnected` | id | null | outgoing: reportOutgoingCall(connectedAt); state → active | setActive(); state → active |
+| `updateLabel` | id, label | null | CXCallUpdate.localizedCallerName only | incoming screen text + record label; never Telecom/notification (D-15) |
+| `answer` | id | null | CXAnswerCallAction; systemUi=false → app-owned session (§6.3; a session that cannot open ends the call `failed` and answers `failed`) | only while the registered host is resumed, else `platformRefused` (§7.1) |
+| `setMuted` | id, muted: bool | null | same value → MuteChanged only; else CXSetMutedCallAction (refused → `platformRefused`); systemUi=false → record + event | record (muteSource=app) + MuteChanged; muted=false also clears global mic mute when set (§7.5) |
+| `setSpeaker` | id, on: bool | null | overrideOutputAudioPort(.speaker/.none), then one AudioRouteChanged with the route read after it (also when unchanged) | target already current → one AudioRouteChanged with it; else requestEndpointChange (§7.5) and the AudioRouteChanged comes when Telecom reports the new endpoint (core-telecom answers before it moves) |
+| `endCall` | id, cause: EndCause name | null | §4.3 mapping (reportCall(endedAt:reason:) or CXEndCallAction) | disconnect with the cause's DisconnectCause |
+| `acknowledge` | id, kind: answered/ended | null | §4.2 | §4.2 |
+| `calls` | — | [Snapshot] | live records then tombstones | same |
+| `voipToken` | — | String? | current PushKit token (hex lowercase) | `unsupported` |
+| `canUseFullScreenIntent` | — | bool | `unsupported` | NotificationManager.canUseFullScreenIntent (API 34+), true below |
+| `openFullScreenIntentSettings` | — | null | `unsupported` | ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT (API 34+), app details below |
+| `showIncomingScreen` | id | null | `unsupported` | ringing incoming record + host resumed, else `unknownCall`/`alreadyEnded`/`platformRefused` (§5) |
+| `playTone` | id, tone: ringback/busy | null | AVAudioPlayer on in-memory PCM, never touches the session; only after AudioActivated (or the app-owned session) | ToneGenerator on STREAM_VOICE_CALL |
+| `stopTone` | id | null | stops | stops |
+
+Common errors: `invalidId` (bad arguments), `unknownCall` (no live record), `alreadyEnded` (tombstone or
+RecentlyEnded), `busy` (another live record, or the id is a live call of the other direction, for
+report/start), `unsupported`, `failed`.
+
+Calls that overlap get one result: a `reportIncoming` of an id whose first report the system has not
+answered yet, and an `answer` while an answer of the same call is on its way, wait for that one and get
+its result (one system request).
+`endCall` of an unknown id is **not** an error: it adds the id to RecentlyEnded (§4.1) and answers null.
+`endCall`/`acknowledge` on a tombstone answer null.
+
+## 3. The record (design §4.1)
+
+```
+Record { id, direction(incoming|outgoing), state(ringing|dialing|connecting|active), systemUi, answered,
+         muted, muteSource(app|system, Android), audioActive, route?, seq, extra, label?, ringDeadline,
+         pendingAcks, tag }
+Tombstone { id, direction, cause, answered, extra, endedAt, seq, pendingAcks }
+RecentlyEnded { id, endedAt }
+```
+
+- One owner: `CallStore` (iOS: its serial queue = the CXProvider delegate queue; Android: the main thread).
+- **seq** starts at 1 when the record is created and rises by 1 with every change of any field and with every
+  record event, echo events included (a `setMuted` / `setSpeaker` that changed nothing). Each event of the
+  record carries the seq after its change, so a listener can drop anything not newer than what it holds.
+  The tombstone keeps the last seq + 1.
+- **One call at a time (I-2)**: report/start with another id while a live record exists → `busy`, before any
+  notification, ringtone, Telecom or CallKit call. Tombstones do not count.
+- **Same id again (I-1)**: report of a live id refreshes nothing visible except a new label; no new
+  notification, ring, Telecom call, event or deadline. Report of a tombstone or RecentlyEnded id → `alreadyEnded`.
+- **Ring time**: `ringDeadline` = creation + ringSeconds (default 35, config). At the deadline an unanswered
+  incoming record ends with `unanswered`. Fixed at creation (REQ-AND-02).
+- **Tombstone**: made at the end; removed when its pendingAcks are empty or 35 s after the end, whichever
+  comes first. **RecentlyEnded**: every ended id for 35 s, independent of acks.
+- **Android, incoming report refused by Telecom** (`addCall` fails): the record is removed, the id goes to
+  RecentlyEnded, the reply is `failed` and no event is sent (nothing was shown).
+- **Android, Telecom ends a ringing call**: Telecom's reject (watch, car, Bluetooth — DisconnectCause REJECTED)
+  → `declinedByUser`; any other Telecom end while ringing → `unanswered`; after the answer → `endedByUser`.
+- The tombstone keeps `systemUi` (false for a call CallKit refused to show).
+- **tag**: 4 hex chars from a random source at creation, never derived from the id; the only per-call value
+  allowed in logs (I-6).
+
+States: incoming `ringing → connecting (answered) → active (reportConnected)`; outgoing
+`dialing → connecting (reportConnecting, iOS) → active`. `answered` becomes true on the answer of an incoming
+call and stays true; outgoing calls never set it.
+
+## 4. Snapshot (calls()) — wire map
+
+```
+{ id, direction, state ("ended" for a tombstone), systemUi: bool, answered: bool, muted: bool,
+  audioActive: bool, route: receiver|speaker|bluetooth|wired|other|null, seq: int,
+  cause: EndCause name|null, extra: {String:String}, pendingAcks: [answered|ended] }
+```
+
+## 5. Events — wire maps
+
+Every event is a flat map with `kind`. Record events carry `id` and `seq`.
+
+| kind | fields | when |
+|---|---|---|
+| `shown` | id, seq | system UI up (not for BFU, busy refusal, failed report) |
+| `answered` | id, seq | user or system answered; adds pendingAck answered |
+| `ended` | id, seq, cause, answered, extra | end; adds pendingAck ended |
+| `muteChanged` | id, seq, muted | mute changed, or a setMuted that changed nothing |
+| `audioActivated` / `audioDeactivated` | id, seq | iOS didActivate / didDeactivate for the record |
+| `routeChanged` | id, seq, route | route changed, or a setSpeaker that changed nothing |
+| `actionTimedOut` | id, action (answer/end/start/mute) | iOS timedOutPerforming |
+| `providerReset` | count | iOS providerDidReset; each live record first gets its own `ended` with cause `reset` (I-10) |
+| `voipToken` | token: String? | iOS token change; a new listener gets the current value first |
+| `eventsDropped` | count | queue overflow: sent first to an engine that starts listening and missed `count` events (engines listening at the time received them all) |
+
+**Hub (design §4.2)**: one process-wide queue (max 64). Each engine that listens gets every new event. When an
+engine starts listening it first gets the queued events it has not received. An event leaves the queue when
+its call has neither a record nor a tombstone — the app acknowledged it fully, or 35 s passed after the end
+(I-7); a call the app already handled is not replayed to a new engine. RecentlyEnded only refuses reports. On overflow the oldest
+are dropped; an engine that attaches later and would have received them gets `eventsDropped` first. Events are sent on
+the platform main thread. On the Dart side one native listener serves every Dart listener and stops when the
+last Dart listener cancels (so native keeps what the engine has not received); a Dart listener that joins
+while others listen gets the current `voipToken` first.
+
+## 6. Configuration (read natively at startup; no Dart configure)
+
+iOS — `Info.plist` dictionary `NativeCallKit`:
+
+| Key | Type | Default |
+|---|---|---|
+| `AnonymousLabel` | String | "<CFBundleDisplayName> Call" (CallKit shows the app's name as the provider) |
+| `RingtoneSound` | String (bundle file) | system default |
+| `IconTemplateImage` | String (asset name) | none |
+| `RingSeconds` | Number, clamped 5…120 | 35 |
+| `RingbackSound` | String (bundle file) | generated 425 Hz, 1 s on / 4 s off |
+| `BusySound` | String (bundle file) | generated 425 Hz, 0.5 s on / 0.5 s off |
+
+Fixed (not configurable): includesCallsInRecents=false, supportsVideo=false, maximumCallGroups=1,
+maximumCallsPerCallGroup=1, supportedHandleTypes=[.generic], supportsHolding=false, supportsGrouping=false,
+supportsUngrouping=false, supportsDTMF=false. `UIBackgroundModes` must contain `voip` and `audio` (S-12) and
+`NSMicrophoneUsageDescription` must exist — checked at start; a missing entry is one fixed error line and an
+assertion failure in debug builds.
+
+Android — `<meta-data>` in the app manifest's `<application>` and resources:
+
+| meta-data name | Type | Default |
+|---|---|---|
+| `com.calidalab.nativecallkit.RING_SECONDS` | integer | 35 |
+| `com.calidalab.nativecallkit.SMALL_ICON` | drawable resource | app icon |
+| `com.calidalab.nativecallkit.ACCENT_COLOR` | color resource | none |
+| `com.calidalab.nativecallkit.RINGTONE` | raw resource | default ringtone |
+| `com.calidalab.nativecallkit.RINGBACK` | raw resource | ToneGenerator TONE_SUP_RINGTONE |
+| `com.calidalab.nativecallkit.BUSY` | raw resource | ToneGenerator TONE_SUP_BUSY |
+
+Strings are resources the app can override: `nck_anonymous_label`, `nck_channel_incoming`,
+`nck_channel_ongoing`, `nck_incoming`, `nck_ongoing`, `nck_ending`, `nck_answer`, `nck_decline`,
+`nck_hang_up`. Defaults are English.
+
+## 7. Native host API
+
+iOS (Runner):
+
+```swift
+NativeCallKit.start(pushDelegate: NativeCallKitPushDelegate, hostDelegate: NativeCallKitHostDelegate)
+// call from application(_:didFinishLaunchingWithOptions:) before returning; creates CXProvider and
+// PKPushRegistry (design §6.1).
+
+public enum NativeCallKitPushDecision {
+  case report(callId: String, extra: [String: String])   // ring (push rules 2–4 of §6.1 apply)
+  case reportAndFail                                     // malformed or unanswerable (BFU): report, end failed, no event (I-9)
+}
+public protocol NativeCallKitPushDelegate: AnyObject {
+  func nativeCallKitDecide(_ payload: [AnyHashable: Any]) -> NativeCallKitPushDecision   // synchronous, on the plugin queue
+}
+public enum NativeCallKitAudioStep {
+  case activate(AVAudioSession)       // CallKit's didActivate: RTCAudioSession.audioSessionDidActivate + isAudioEnabled = true
+  case enableWithoutActivation        // no didActivate within 2 s (§6.3 fallback): isAudioEnabled = true only
+  case deactivate(AVAudioSession)     // CallKit's didDeactivate: audioSessionDidDeactivate + isAudioEnabled = false
+  case disableWithoutDeactivation     // the call ended after the fallback: isAudioEnabled = false only
+}
+public protocol NativeCallKitHostDelegate: AnyObject {
+  func nativeCallKitAudio(_ step: NativeCallKitAudioStep, callId: String)   // on the plugin queue (serial, not main)
+  func nativeCallKitDidAnswer(callId: String)    // e.g. begin a background task
+  func nativeCallKitCallDidEnd(callId: String)   // e.g. end that background task
+}
+```
+
+Both delegates are held strongly from `start` on. All hooks run on the plugin's serial queue.
+The plugin decides when to send each audio step (pairing rule §6.3: every activate/enable is paired with one
+deactivate/disable; a late didActivate after the fallback is paired too); the host forwards to RTCAudioSession.
+
+Android (host activity):
+
+```kotlin
+NativeCallKit.registerHost(activity)                 // in onCreate; the plugin tracks resumed/destroyed
+NativeCallKit.acceptGrant(context): AcceptGrant      // state none|acceptPending|callUnderWay + listener (§7.3)
+```
+
+The host calls `setShowWhenLocked(state != NONE)` from the grant listener. Notification buttons carry the id as
+an extra only; calls are told apart by request code. Answer → `AnswerActivity` and the full-screen intent →
+`IncomingCallActivity` (`PendingIntent.getActivity`). Decline and the ongoing call's Hang up go to the call
+service (`PendingIntent.getService`) while a host Activity is alive and not finishing — the lock screen asks
+no unlock for it — and to `DeclineActivity` (`getActivity`) otherwise, so the host opens and its engine can
+tell the caller; the notification is built again when the host comes or goes, and a service decline that
+arrives with no host only rebuilds it. A decline on `IncomingCallActivity` also opens the host when none is
+alive. Several host activities may be registered. None of the Activities hosts Flutter (I-11).
+
+## 8. Logging (I-6)
+
+Allowed: fixed texts, state names, error codes, counts, durations, the record tag, route/port **types**.
+Never: id (any part), nonce, token, label, extra, Bluetooth/port names, addresses. iOS uses `os_log` with
+subsystem `com.calidalab.nativecallkit` and `%{public}` only for allowed values; Android tag `NativeCallKit`.
