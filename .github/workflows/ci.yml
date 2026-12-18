@@ -15,7 +15,7 @@ jobs:
     steps:
       - name: Xcode 27.2
         run: sudo xcode-select -s /Applications/Xcode_27.2.app
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: No attribution trailers
@@ -27,7 +27,7 @@ jobs:
         with:
           flutter-version: 3.47.9
           channel: stable
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: 17
