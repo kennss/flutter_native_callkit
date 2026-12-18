@@ -8,7 +8,7 @@
 // @author      Kennt Kim
 // @company     Calida Lab
 // @created     2026-12-18
-// @lastUpdated 2026-12-18 (design 7th: generated ids, a CallKit that does not answer, Design7Tests;
+// @lastUpdated 2026-12-19 (device P2: the second perform of the same mute; design 7th: generated ids, a CallKit that does not answer, Design7Tests;
 //              Review7DynamicTests of the dynamic review)
 //
 // @functions
@@ -439,6 +439,21 @@ final class RunnerTests: XCTestCase {
         XCTAssertEqual(Set(seqs).count, seqs.count)
         h.calls.error = TestError()
         XCTAssertEqual(failure(h.call { $0.setMuted(id: idA, muted: true, reply: $1) }), "platformRefused")
+    }
+
+    func testTheSystemsSecondPerformOfTheSameMuteSendsNoEvent() {
+        // Device P2 (2026-12-19): callservicesd commits an app-requested mute a
+        // second time; the app got two MuteChanged for one tap.
+        let h = Harness()
+        _ = h.call { $0.reportIncoming(id: idA, extra: [:], reply: $1) }
+        _ = h.call { $0.answer(id: idA, reply: $1) }
+        h.events.removeAll()
+        _ = h.call { $0.setMuted(id: idA, muted: true, reply: $1) }
+        var fulfilled = false
+        h.run { fulfilled = $0.performMute(UUID(uuidString: idA)!, muted: true) }
+        XCTAssertTrue(fulfilled, "the echo is fulfilled, not failed")
+        XCTAssertEqual(h.kinds(), ["muteChanged"])
+        XCTAssertEqual(h.events.last?["muted"] as? Bool, true)
     }
 
     func testSpeakerSendsTheRouteEvenWhenUnchanged() {
@@ -1517,7 +1532,9 @@ final class Review7DynamicTests: XCTestCase {
         XCTAssertEqual(m2.codes, ["platformRefused"])
         XCTAssertEqual(m3.codes, ["ok"])
         let mutes = h.events[before...].filter { $0["kind"] as? String == "muteChanged" }.map { $0["muted"] as? Bool }
-        XCTAssertEqual(mutes, [true, true, true], "perform, the refusal's real value, perform")
+        // The third perform finds the call already muted: no event (device P2, 2026-12-19); the
+        // refusal's event, sent after the third request, already told the app the value.
+        XCTAssertEqual(mutes, [true, true], "perform, the refusal's real value")
         XCTAssertEqual(h.snapshots().first?["muted"] as? Bool, true)
         h.advance(10)
         XCTAssertEqual([m1.codes.count, m2.codes.count, m3.codes.count], [1, 1, 1])

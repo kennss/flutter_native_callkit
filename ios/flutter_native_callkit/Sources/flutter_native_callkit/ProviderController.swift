@@ -7,7 +7,7 @@
 // @author      Kennt Kim
 // @company     Calida Lab
 // @created     2026-12-18
-// @lastUpdated 2026-12-18 (design 7th: one CallSession per call; a 10 s watchdog answers every CallKit request;
+// @lastUpdated 2026-12-19 (device P2: a mute perform that changes nothing sends no event; design 7th: one CallSession per call; a 10 s watchdog answers every CallKit request;
 //              a mute already asked for joins that request; the pairing rule lives in AudioPairing and a
 //              didDeactivate re-arms the fallback of a live call; reportConnected needs an answer; a label
 //              change bumps seq; the same outgoing id takes only a new label)
@@ -511,6 +511,10 @@ final class ProviderController {
     func performMute(_ uuid: UUID, muted: Bool) -> Bool {
         check()
         guard let r = store.live(uuid: uuid) else { return false }
+        // iOS performs an app-requested mute twice: after the first perform,
+        // callservicesd sets audioSessionMuted and commits the same action again
+        // (iPhone, iOS 27, 2026-12-19). Nothing changed: no event (PROTOCOL §3).
+        guard r.muted != muted else { return true }
         r.muted = muted
         r.bump()
         hub.post(CallEventWire.muteChanged(r), id: r.id, now: now())

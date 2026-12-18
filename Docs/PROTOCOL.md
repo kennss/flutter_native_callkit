@@ -124,7 +124,7 @@ Every event is a flat map with `kind`. Record events carry `id` and `seq`.
 | `shown` | id, seq | incoming call's system UI up (not for BFU, busy refusal, failed report). Outgoing calls have none: the `startOutgoing` reply means it |
 | `answered` | id, seq | user or system answered; adds pendingAck answered |
 | `ended` | id, seq, cause, answered, extra | end; adds pendingAck ended |
-| `muteChanged` | id, seq, muted | mute changed, or a setMuted that changed nothing |
+| `muteChanged` | id, seq, muted | mute changed, or a setMuted that changed nothing — a system perform with the value the call already has sends none (iOS performs an app-requested mute twice, device P2 2026-12-19) |
 | `audioActivated` / `audioDeactivated` | id, seq | iOS didActivate / didDeactivate for the record. `audioDeactivated` only for a record that had `audioActivated` (7th) |
 | `routeChanged` | id, seq, route | route changed, or a setSpeaker that changed nothing |
 | `actionTimedOut` | id, action: answer/end/start/mute/other (an enum in Dart, 7th) | iOS timedOutPerforming |

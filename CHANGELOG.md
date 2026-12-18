@@ -11,3 +11,5 @@
   report and names no call; reportConnected needs an answer; a label change bumps seq; plugin
   notification ids come from NOTIFICATION_ID_BASE; new error code invalidArgument; ActionTimedOut.action
   is an enum.
+- Device tests (iPhone, Galaxy): iOS sends no MuteChanged for a CallKit mute perform that changes
+  nothing — iOS performs an app-requested mute a second time.
