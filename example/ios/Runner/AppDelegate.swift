@@ -6,7 +6,7 @@
 // @author      Kennt Kim
 // @company     Calida Lab
 // @created     2026-12-18
-// @lastUpdated 2026-12-18
+// @lastUpdated 2026-12-19 (the end-acknowledged hook is logged too)
 //
 // @functions
 //  - AppDelegate.application(_:didFinishLaunchingWithOptions:): NativeCallKit.start
@@ -49,6 +49,10 @@ final class ExampleHostDelegate: NativeCallKitHostDelegate {
 
     func nativeCallKitCallDidEnd(callId: String) {
         log.log("did end")
+    }
+
+    func nativeCallKitEndAcknowledged(callId: String) {
+        log.log("end acknowledged")
     }
 }
 

@@ -7,7 +7,8 @@
  * @author      Kennt Kim
  * @company     Calida Lab
  * @created     2026-12-18
- * @lastUpdated 2026-12-18
+ * @lastUpdated 2026-12-19 (SnowChat P4 review round 2: a second report of a live incoming id adds the extra the
+ *              record lacks)
  *
  * @functions
  *  - CallControllerTest: the cases
@@ -44,6 +45,31 @@ class CallControllerTest {
         assertEquals(1, rig.telecom.added.size)
         assertEquals(1, rig.ringer.starts)
         assertEquals(listOf("shown"), rig.kinds())
+    }
+
+    @Test
+    fun aSecondReportOfALiveIncomingIdAddsTheExtraTheRecordLacks() {
+        val rig = Rig()
+        rig.call { rig.controller.reportIncoming(ID_A, mapOf("k" to "app"), it) }
+        rig.telecom.events().onAdded(FakeControl())
+        val seq = rig.controller.store.live(ID_A)!!.seq
+        // The push's report after the app's: its nonce joins; the app's entry keeps its value.
+        val o = rig.call { rig.controller.reportIncoming(ID_A, mapOf("k" to "push", "pushNonce" to "n"), it) }
+        assertNull(o.failure)
+        assertEquals(mapOf("k" to "app", "pushNonce" to "n"), rig.controller.store.live(ID_A)!!.extra)
+        assertEquals(seq + 1, rig.controller.store.live(ID_A)!!.seq)
+        assertEquals(1, rig.telecom.added.size)
+        // Nothing new: no change, no seq.
+        rig.call { rig.controller.reportIncoming(ID_A, mapOf("pushNonce" to "other"), it) }
+        assertEquals("n", rig.controller.store.live(ID_A)!!.extra["pushNonce"])
+        assertEquals(seq + 1, rig.controller.store.live(ID_A)!!.seq)
+        // Past the limit of 8 entries: nothing is added.
+        val many = (1..8).associate { "x$it" to "v" }
+        rig.call { rig.controller.reportIncoming(ID_A, many, it) }
+        assertEquals(2, rig.controller.store.live(ID_A)!!.extra.size)
+        // The tombstone keeps the merged extra.
+        rig.call { rig.controller.endCall(ID_A, EndCause.REMOTE_ENDED, it) }
+        assertEquals("n", rig.controller.store.tombstone(ID_A)!!.extra["pushNonce"])
     }
 
     @Test

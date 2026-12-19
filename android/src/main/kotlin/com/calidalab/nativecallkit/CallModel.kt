@@ -5,7 +5,9 @@
  * @author      Kennt Kim
  * @company     Calida Lab
  * @created     2026-12-18
- * @lastUpdated 2026-12-18 (design 7th: no creation time or pending end cause — nothing read them)
+ * @lastUpdated 2026-12-19 (SnowChat P4 review round 2: a record's extra gains the entries a later report of the
+ *              same live incoming id carries — CallController.mergeExtra). Earlier 2026-12-18 (design 7th: no creation
+ *              time or pending end cause — nothing read them)
  *
  * @functions
  *  - CallDirection / CallPhase / EndCause / AckKind / AudioRoute / CallTone / MuteSource: wire enums
@@ -73,7 +75,8 @@ class CallRecord(
     val id: String,
     val direction: CallDirection,
     var phase: CallPhase,
-    val extra: Map<String, String>,
+    /** Grows only: a later report of the same live incoming id adds the keys it lacks (CallController.mergeExtra). */
+    var extra: Map<String, String>,
     /** In memory only; never logged, never in Telecom or a notification (I-5, D-15). */
     var label: String?,
     /** Notification id of this call; different per call (design §7.1 step 4). */

@@ -27,7 +27,7 @@ extra ≤ 8 entries, key 1…64 chars, value ≤ 256 chars; label ≤ 128 chars.
 
 | Method | Arguments | Result | iOS | Android |
 |---|---|---|---|---|
-| `reportIncoming` | id, extra: {String:String} | null | §6.1 (non-PushKit paths: CXProvider.reportNewIncomingCall). CallKit refusal → `platformRefused`; the record: Focus / block list filtered → ended `unanswered`; UUID already known → ended `failed`; any other refusal → kept with systemUi=false (V3, §5). A PushKit report CallKit refuses ends `failed` unless filtered | §7.1 addCall incoming + ringing UI; Telecom refusal → `failed`, no record, no event |
+| `reportIncoming` | id, extra: {String:String} | null | §6.1 (non-PushKit paths: CXProvider.reportNewIncomingCall). CallKit refusal → `platformRefused`; the record: Focus / block list filtered → ended `unanswered`; UUID already known → ended `failed`; any other refusal → kept with systemUi=false (V3, §5) — the same for a PushKit report: V3 applies whatever path reported first, and a later report of that id succeeds on the same record (read `calls()` for its systemUi) | §7.1 addCall incoming + ringing UI; Telecom refusal → `failed`, no record, no event |
 | `startOutgoing` | id, label: String? | null | CXStartCallAction; refused → `failed`, no record (D-17). Same live outgoing id → only a new label is applied (7th) | addCall outgoing; refused → `failed`, no record (F5-12). Same id while Telecom adds it → the first request's result (7th) |
 | `reportConnecting` | id | null | reportOutgoingCall(startedConnectingAt) for outgoing; state → connecting | state → connecting (no Telecom call) |
 | `reportConnected` | id | null | outgoing: reportOutgoingCall(connectedAt); state → active. An incoming call not answered yet → `failed`, nothing changes (7th) | setActive(); state → active. Same rule for an unanswered incoming call (7th) |
@@ -52,6 +52,11 @@ report/start), `unsupported`, `failed`.
 Calls that overlap get one result: a `reportIncoming` or `startOutgoing` (7th) of an id whose first request
 the system has not answered yet, and an `answer` while an answer of the same call is on its way, wait for that
 one and get its result (one system request). If the call ends meanwhile they all get `alreadyEnded`.
+
+A `reportIncoming` of a live incoming id — from the app or, on iOS, a PushKit report under rule 2 of §6.1 —
+adds the extra entries the record lacks; entries it has keep their values, and entries that would take it past
+8 are not added; a change raises seq. The push's nonce thus reaches the record whichever path reported first
+(SnowChat P4 review round 2, 2026-12-19).
 
 iOS, no CallKit completion within 10 s (7th, design §6.4) — the reply goes first, a late completion only
 updates state:
@@ -153,6 +158,10 @@ iOS — `Info.plist` dictionary `NativeCallKit`:
 | `RingSeconds` | Number, clamped 5…120 | 35 |
 | `RingbackSound` | String (bundle file) | generated 425 Hz, 1 s on / 4 s off |
 | `BusySound` | String (bundle file) | generated 425 Hz, 0.5 s on / 0.5 s off |
+| `PreferredSampleRate` | Number (Hz), 8000…48000 (8th) | 48000 |
+| `PreferredIOBufferDuration` | Number (s), 0.002…0.1 (8th) | 0.02 |
+
+The provider's name is the app's display name: `CXProviderConfiguration.localizedName` is "No longer supported" since iOS 14. At start the plugin reads the VoIP token PushKit already holds (8th), so `voipToken()` has it even when `didUpdate` does not come again.
 
 Fixed (not configurable): includesCallsInRecents=false, supportsVideo=false, maximumCallGroups=1,
 maximumCallsPerCallGroup=1, supportedHandleTypes=[.generic], supportsHolding=false, supportsGrouping=false,
@@ -201,10 +210,31 @@ public enum NativeCallKitAudioStep {
 }
 public protocol NativeCallKitHostDelegate: AnyObject {
   func nativeCallKitAudio(_ step: NativeCallKitAudioStep, callId: String)   // on the plugin queue (serial, not main)
-  func nativeCallKitDidAnswer(callId: String)    // e.g. begin a background task
-  func nativeCallKitCallDidEnd(callId: String)   // e.g. end that background task
+  func nativeCallKitDidAnswer(callId: String)         // e.g. begin a background task
+  func nativeCallKitCallDidEnd(callId: String)        // the end; the app has not handled it yet
+  func nativeCallKitEndAcknowledged(callId: String)   // the end is settled (below); empty default implementation
 }
 ```
+
+**End-acknowledged hook** (SnowChat P4 device test, 2026-12-19): a call's end reaches the app as an `ended` event
+and the app still has work to do for it (SnowChat sends its call_end to the peer). iOS suspends a background app
+as soon as nothing keeps it running — on the device a decline from the lock screen was followed by suspension
+165 ms later, before the app's call_end left, and the caller rang to its timeout. The host keeps the process
+running from `nativeCallKitCallDidEnd` to `nativeCallKitEndAcknowledged` (a background task), and the app
+acknowledges the end once it has handled it. Rules:
+
+- `nativeCallKitCallDidEnd(id)` is the first step of an end: before the plugin deactivates a session it owns (a record
+  CallKit refused, V3) and before the `ended` event — the host's background task exists before the process can lose
+  its audio or the app can acknowledge the end.
+- `nativeCallKitEndAcknowledged(id)` runs exactly once for each call that had `nativeCallKitCallDidEnd`, always
+  after it, on the plugin queue: when `acknowledge(id, ended)` clears that tombstone's pending end, or — the app
+  never acknowledged it — when the tombstone expires 35 s after the end (§3) and the plugin drops the end.
+- No end is settled at once: every end the plugin makes (every cause, `reset` included, also the ends the app
+  asked for with `endCall` — the app acknowledges those on their event) adds the pending ack `ended` (§5).
+  Ids that never had a record — a push reported and failed (`reportAndFail`, rule 1 and 2a of §6.1), `endCall`
+  of an unknown id, a start CallKit refused (D-17) — have neither the end hook nor this one.
+- An `acknowledge(id, answered)`, a second `acknowledge(id, ended)`, an acknowledge of a live record or of an
+  unknown id run no hook.
 
 Both delegates are held strongly from `start` on. All hooks run on the plugin's serial queue.
 The plugin decides when to send each audio step (pairing rule §6.3: every activate/enable is paired with one

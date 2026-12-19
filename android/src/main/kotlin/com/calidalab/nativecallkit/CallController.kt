@@ -6,7 +6,9 @@
  * @author      Kennt Kim
  * @company     Calida Lab
  * @created     2026-12-18
- * @lastUpdated 2026-12-18 (design 7th: one CallSession per call, the record ends before Telecom is disconnected,
+ * @lastUpdated 2026-12-19 (SnowChat P4 review round 2: a second report of a live incoming id adds the extra
+ *              entries the record lacks — the push nonce a cancel push is matched with, when the app reported
+ *              first). Earlier 2026-12-18 (design 7th: one CallSession per call, the record ends before Telecom is disconnected,
  *              outgoing adds share the first result, an error while showing ends the call failed,
  *              reportConnected needs an answer, a label change bumps seq, notification ids in a range never
  *              shared with a call still kept, an answer that cannot start or whose call ends is answered)
@@ -15,6 +17,7 @@
  *  - CallController.reportIncoming / startOutgoing / reportConnecting / reportConnected / updateLabel / answer /
  *    setMuted / setSpeaker / endCall / acknowledge / calls / playTone / stopTone / showIncomingScreen: the Dart API
  *  - CallController.answerFromUi(id) / declineFromUi(id): the plugin's Activities (visible windows)
+ *  - CallController.mergeExtra(record, extra): a second report of a live incoming id adds the extra it lacks
  *  - CallController.onHostResumed() / onTaskRemoved(): host and service lifecycle
  *  - CallController.disconnectCode(cause): EndCause → android.telecom.DisconnectCause code
  *  - Failure / Reply: the method-channel error codes and the single reply
@@ -160,8 +163,10 @@ class CallController(
     fun reportIncoming(id: String, extra: Map<String, String>, reply: Reply) {
         when (store.admit(id)) {
             Admission.SAME_LIVE -> {
+                val live = store.live(id)
                 // The id is a live outgoing call: not this incoming call.
-                if (store.live(id)?.direction != CallDirection.INCOMING) return reply.fail(Failure.BUSY)
+                if (live?.direction != CallDirection.INCOMING) return reply.fail(Failure.BUSY)
+                mergeExtra(live, extra)
                 return joinAdd(id, reply)
             }
             Admission.ALREADY_ENDED -> return reply.fail(Failure.ALREADY_ENDED)
@@ -558,6 +563,19 @@ class CallController(
         val events = Events(r)
         sessions[r.id] = CallSession(events).also { it.addReplies = mutableListOf(reply) }
         return events
+    }
+
+    /**
+     * A second report of a live incoming call — the other path's (the push's after the app's, or the reverse) —
+     * adds the extra entries the record lacks: the push nonce a cancel push is matched with is in the push's
+     * report only (Docs/PROTOCOL.md §2). Entries the record has keep their values; entries that would take the
+     * record past CallIds.MAX_EXTRA_ENTRIES are not added. A change bumps seq.
+     */
+    private fun mergeExtra(r: CallRecord, extra: Map<String, String>) {
+        val missing = extra.filterKeys { it !in r.extra }
+        if (missing.isEmpty() || r.extra.size + missing.size > CallIds.MAX_EXTRA_ENTRIES) return
+        r.extra = r.extra + missing
+        r.bump()
     }
 
     /** A request for a live id: the first request's result if Telecom is still adding it (§7.1). */

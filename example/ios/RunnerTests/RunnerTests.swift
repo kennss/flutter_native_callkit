@@ -8,7 +8,12 @@
 // @author      Kennt Kim
 // @company     Calida Lab
 // @created     2026-12-18
-// @lastUpdated 2026-12-19 (device P2: the second perform of the same mute; design 7th: generated ids, a CallKit that does not answer, Design7Tests;
+// @lastUpdated 2026-12-19 (SnowChat P4 review 3: the end hook runs before a session the plugin owns goes off and
+//              before the ended event; SnowChat P4 device test, background end: EndAcknowledgedHookTests — the host's
+//              end-acknowledged hook after the end hook, once per call, on the app's acknowledge or the tombstone's
+//              expiry; SnowChat P4 review round 2: a second report of a live incoming id adds the extra it
+//              lacks, also a PushKit report under rule 2; P4 review M-2: a push report CallKit refuses for another reason keeps its record;
+//              design 8th L-1: audio preference keys; device P2: the second perform of the same mute; design 7th: generated ids, a CallKit that does not answer, Design7Tests;
 //              Review7DynamicTests of the dynamic review)
 //
 // @functions
@@ -18,6 +23,10 @@
 //  - Design7Tests: the 7th revision's rules (X-02, X-05, X-06, X-07, X-08, label seq, same outgoing id)
 //  - Review7DynamicTests: adversarial sequences of the dynamic review (watchdog then late completion, mute
 //    crossings, provider reset in flight, a late didDeactivate, push rules 1–3, PushKit completions)
+//  - EndAcknowledgedHookTests: nativeCallKitEndAcknowledged (Docs/PROTOCOL.md §7) — order end → ack, exactly
+//    once per call, never for an id without an end hook; the end hook before an owned session goes off and before
+//    the ended event
+//  - HostWithoutAckHook: a host that does not implement the new hook (the default applies)
 //
 
 import AVFoundation
@@ -131,6 +140,9 @@ final class FakeHost: NativeCallKitHostDelegate {
     var steps: [String] = []
     var answered = 0
     var ended = 0
+    /// The answer / end / end-acknowledged hooks in order, with their ids
+    /// (test ids only — nothing is logged).
+    var hooks: [String] = []
     func nativeCallKitAudio(_ step: NativeCallKitAudioStep, callId: String) {
         switch step {
         case .activate: steps.append("activate")
@@ -139,7 +151,26 @@ final class FakeHost: NativeCallKitHostDelegate {
         case .disableWithoutDeactivation: steps.append("disable")
         }
     }
-    func nativeCallKitDidAnswer(callId: String) { answered += 1 }
+    func nativeCallKitDidAnswer(callId: String) {
+        answered += 1
+        hooks.append("answer " + callId)
+    }
+    /// Runs inside the end hook (a test reads the plugin's state at that moment).
+    var onEnd: (() -> Void)?
+    func nativeCallKitCallDidEnd(callId: String) {
+        onEnd?()
+        ended += 1
+        hooks.append("end " + callId)
+    }
+    func nativeCallKitEndAcknowledged(callId: String) { hooks.append("ack " + callId) }
+}
+
+/// A host written before nativeCallKitEndAcknowledged: it builds unchanged
+/// (the hook has an empty default implementation).
+final class HostWithoutAckHook: NativeCallKitHostDelegate {
+    var ended = 0
+    func nativeCallKitAudio(_ step: NativeCallKitAudioStep, callId: String) {}
+    func nativeCallKitDidAnswer(callId: String) {}
     func nativeCallKitCallDidEnd(callId: String) { ended += 1 }
 }
 
@@ -166,7 +197,8 @@ final class Harness {
 
     init() {
         let config = NativeCallKitConfiguration(anonymousLabel: "Test Call", ringSeconds: 35, ringtoneSound: nil,
-                                                iconTemplateImage: nil, ringbackSound: nil, busySound: nil)
+                                                iconTemplateImage: nil, ringbackSound: nil, busySound: nil,
+                                                preferredSampleRate: 48_000, preferredIOBufferDuration: 0.02)
         let hub = EventHub(queue: queue) { block in block() }
         let scheduler = self.scheduler
         controller = ProviderController(queue: queue, config: config, hub: hub, provider: provider,
@@ -245,6 +277,25 @@ final class RunnerTests: XCTestCase {
         XCTAssertEqual(snap["state"] as? String, "ringing")
         XCTAssertEqual(snap["extra"] as? [String: String], ["pushNonce": "n"])
         XCTAssertEqual(snap["seq"] as? Int, h.events[0]["seq"] as? Int)
+    }
+
+    /// SnowChat P4 review round 2: a second report of a live incoming id adds
+    /// the extra entries the record lacks; entries it has keep their values.
+    func testASecondReportOfALiveIncomingIdAddsTheExtraItLacks() {
+        let h = Harness()
+        XCTAssertTrue(succeeded(h.call { $0.reportIncoming(id: idA, extra: ["k": "app"], reply: $1) }))
+        let seq = h.snapshots().first!["seq"] as? Int
+        XCTAssertTrue(succeeded(h.call { $0.reportIncoming(id: idA, extra: ["k": "push", "pushNonce": "n"], reply: $1) }))
+        var snap = h.snapshots().first!
+        XCTAssertEqual(snap["extra"] as? [String: String], ["k": "app", "pushNonce": "n"])
+        XCTAssertEqual(snap["seq"] as? Int, seq.map { $0 + 1 })
+        XCTAssertEqual(h.provider.reports.count, 1)
+        // Past the limit of 8 entries: nothing is added.
+        var many: [String: String] = [:]
+        for i in 1...8 { many["x\(i)"] = "v" }
+        _ = h.call { $0.reportIncoming(id: idA, extra: many, reply: $1) }
+        snap = h.snapshots().first!
+        XCTAssertEqual((snap["extra"] as? [String: String])?.count, 2)
     }
 
     func testAnotherIdWhileLiveIsBusyBeforeAnyReport() {
@@ -441,6 +492,16 @@ final class RunnerTests: XCTestCase {
         XCTAssertEqual(failure(h.call { $0.setMuted(id: idA, muted: true, reply: $1) }), "platformRefused")
     }
 
+    // MARK: configuration (design 8th L-1)
+
+    func testAudioPreferencesComeFromInfoPlistInsideTheirRange() {
+        XCTAssertEqual(NativeCallKitConfiguration.bounded(0.005, default: 0.02, 0.002...0.1), 0.005)
+        XCTAssertEqual(NativeCallKitConfiguration.bounded(nil, default: 0.02, 0.002...0.1), 0.02)
+        XCTAssertEqual(NativeCallKitConfiguration.bounded(5, default: 0.02, 0.002...0.1), 0.02, "out of range")
+        XCTAssertEqual(NativeCallKitConfiguration.bounded("x", default: 48_000, 8_000...48_000), 48_000, "not a number")
+        XCTAssertEqual(NativeCallKitConfiguration.bounded(NSNumber(value: 44_100), default: 48_000, 8_000...48_000), 44_100)
+    }
+
     func testTheSystemsSecondPerformOfTheSameMuteSendsNoEvent() {
         // Device P2 (2026-12-19): callservicesd commits an app-requested mute a
         // second time; the app got two MuteChanged for one tap.
@@ -568,6 +629,17 @@ final class RunnerTests: XCTestCase {
         XCTAssertEqual(h.kinds(), ["shown"])
     }
 
+    /// SnowChat P4 review round 2: the socket path reported first; the push's
+    /// nonce joins the record (rule 2), with or without a report to meet.
+    func testPushForALiveCallAddsItsExtra() {
+        let h = Harness()
+        _ = h.call { $0.reportIncoming(id: idA, extra: [:], reply: $1) }
+        h.pushDelegate.decision = .report(callId: idA, extra: ["pushNonce": "n"])
+        XCTAssertEqual(push(h, mustReport: false), 1)
+        XCTAssertEqual(h.snapshots().first!["extra"] as? [String: String], ["pushNonce": "n"])
+        XCTAssertEqual(h.provider.reports.count, 1)
+    }
+
     func testPushForAnEndedCallReportsAFreshUuidAndEndsIt() {
         let h = Harness()
         _ = h.call { $0.endCall(id: idA, cause: .remoteEnded, reply: $1) }
@@ -667,7 +739,8 @@ final class HHarness {
 
     init() {
         let config = NativeCallKitConfiguration(anonymousLabel: "Test Call", ringSeconds: 35, ringtoneSound: nil,
-                                                iconTemplateImage: nil, ringbackSound: nil, busySound: nil)
+                                                iconTemplateImage: nil, ringbackSound: nil, busySound: nil,
+                                                preferredSampleRate: 48_000, preferredIOBufferDuration: 0.02)
         let hub = EventHub(queue: queue) { block in block() }
         let scheduler = self.scheduler
         controller = ProviderController(queue: queue, config: config, hub: hub, provider: provider,
@@ -897,17 +970,26 @@ final class DynamicReviewTests: XCTestCase {
         XCTAssertEqual(h.snapshots().first?["state"] as? String, "ringing")
     }
 
-    // Rule 4 refused: no app code asked for the call, so nothing would ring it —
-    // it ends as failed (one ended event) and the id is not reported again.
-    func testPushRule4RefusedByCallKitCompletesAndEndsTheCall() {
+    // Rule 4 refused for another reason (P4 review M-2): V3 applies whatever
+    // path reported first — the record stays ringing with no system UI and no
+    // event, the app's later socket report of the same id succeeds on it (the
+    // app reads systemUi false and rings it on its own screen), and the ring
+    // time still ends it as unanswered.
+    func testPushRule4RefusedByCallKitKeepsTheRecordWithoutSystemUi() {
         let h = Harness()
         h.provider.reportError = { _ in TestError() }
         h.pushDelegate.decision = .report(callId: idA, extra: [:])
         XCTAssertEqual(push(h, mustReport: true), 1)
-        XCTAssertEqual(h.kinds(), ["ended"])
-        XCTAssertEqual(h.events.first?["cause"] as? String, "failed")
+        XCTAssertTrue(h.events.isEmpty, "no event: the record stays")
+        XCTAssertTrue(h.provider.ended.isEmpty)
         XCTAssertEqual(h.snapshots().first?["systemUi"] as? Bool, false)
-        XCTAssertEqual(failure(h.call { $0.reportIncoming(id: idA, extra: [:], reply: $1) }), "alreadyEnded")
+        XCTAssertEqual(h.snapshots().first?["state"] as? String, "ringing")
+        XCTAssertTrue(succeeded(h.call { $0.reportIncoming(id: idA, extra: [:], reply: $1) }))
+        XCTAssertEqual(h.provider.reports.count, 1, "the same record: not reported again")
+        XCTAssertEqual(h.snapshots().first?["systemUi"] as? Bool, false)
+        h.advance(36)
+        XCTAssertEqual(h.kinds(), ["ended"])
+        XCTAssertEqual(h.events.first?["cause"] as? String, "unanswered")
     }
 
     // Focus / block list: the user is not to be disturbed — the call ends as
@@ -1641,5 +1723,161 @@ final class Review7DynamicTests: XCTestCase {
                 }
             }
         }
+    }
+}
+
+
+/// The end-acknowledged hook (Docs/PROTOCOL.md §7; SnowChat P4 device test 2026-12-19: a lock-screen decline of a
+/// backgrounded app was suspended 165 ms after the end, before the app's end handling ran — the host holds a
+/// background task from the end hook to this one).
+final class EndAcknowledgedHookTests: XCTestCase {
+    private func newId() -> String { UUID().uuidString.lowercased() }
+
+    func testADeclineIsSettledOnlyWhenTheAppAcknowledgesTheEnd() {
+        let h = Harness()
+        let a = newId()
+        _ = h.call { $0.reportIncoming(id: a, extra: [:], reply: $1) }
+        h.run { _ = $0.performEnd(UUID(uuidString: a)!) }
+        XCTAssertEqual(h.events.last?["cause"] as? String, "declinedByUser")
+        XCTAssertEqual(h.host.hooks, ["end " + a], "the end alone does not settle it")
+        _ = h.call { $0.acknowledge(id: a, kind: .answered, reply: $1) }
+        XCTAssertEqual(h.host.hooks, ["end " + a], "an answered ack settles no end")
+        XCTAssertTrue(succeeded(h.call { $0.acknowledge(id: a, kind: .ended, reply: $1) }))
+        XCTAssertEqual(h.host.hooks, ["end " + a, "ack " + a])
+        _ = h.call { $0.acknowledge(id: a, kind: .ended, reply: $1) }
+        h.advance(40)
+        XCTAssertEqual(h.host.hooks, ["end " + a, "ack " + a], "once per call: a second ack and the expiry add none")
+    }
+
+    func testAnAnsweredCallEndedFromCallKitWaitsForTheEndAckNotTheAnswerAck() {
+        let h = Harness()
+        let a = newId()
+        _ = h.call { $0.reportIncoming(id: a, extra: [:], reply: $1) }
+        _ = h.call { $0.answer(id: a, reply: $1) }
+        h.run { _ = $0.performEnd(UUID(uuidString: a)!) }
+        XCTAssertEqual(h.events.last?["cause"] as? String, "endedByUser")
+        XCTAssertEqual(h.host.hooks, ["answer " + a, "end " + a])
+        // The tombstone still holds the answered ack: the end is settled anyway.
+        _ = h.call { $0.acknowledge(id: a, kind: .ended, reply: $1) }
+        XCTAssertEqual(h.host.hooks, ["answer " + a, "end " + a, "ack " + a])
+        XCTAssertEqual(h.snapshots().first?["pendingAcks"] as? [String], ["answered"])
+        _ = h.call { $0.acknowledge(id: a, kind: .answered, reply: $1) }
+        XCTAssertTrue(h.snapshots().isEmpty)
+        XCTAssertEqual(h.host.hooks.count, 3)
+    }
+
+    func testAnOutgoingCallCancelledFromCallKitIsSettledOnTheAck() {
+        let h = Harness()
+        let a = newId()
+        XCTAssertTrue(succeeded(h.call { $0.startOutgoing(id: a, label: nil, reply: $1) }))
+        h.run { _ = $0.performEnd(UUID(uuidString: a)!) }
+        XCTAssertEqual(h.host.hooks, ["end " + a])
+        _ = h.call { $0.acknowledge(id: a, kind: .ended, reply: $1) }
+        XCTAssertEqual(h.host.hooks, ["end " + a, "ack " + a])
+    }
+
+    func testAnEndTheAppNeverAcknowledgesIsSettledWhenItsTombstoneExpires() {
+        let h = Harness()
+        let a = newId()
+        _ = h.call { $0.reportIncoming(id: a, extra: [:], reply: $1) }
+        _ = h.call { $0.endCall(id: a, cause: .remoteEnded, reply: $1) }
+        h.advance(34)
+        XCTAssertEqual(h.host.hooks, ["end " + a])
+        h.advance(2)
+        XCTAssertEqual(h.host.hooks, ["end " + a, "ack " + a], "the plugin dropped the end: settled")
+        _ = h.call { $0.acknowledge(id: a, kind: .ended, reply: $1) }
+        h.advance(40)
+        XCTAssertEqual(h.host.hooks.filter { $0.hasPrefix("ack") }.count, 1)
+    }
+
+    func testAnExpiryFoundByCallsSettlesOnceAndTheTimerAddsNone() {
+        let h = Harness()
+        let a = newId()
+        _ = h.call { $0.reportIncoming(id: a, extra: [:], reply: $1) }
+        _ = h.call { $0.endCall(id: a, cause: .remoteEnded, reply: $1) }
+        // Time passes without the expiry timer firing; calls() expires first.
+        h.queue.sync { h.scheduler.now += 35 }
+        XCTAssertTrue(h.snapshots().isEmpty)
+        XCTAssertEqual(h.host.hooks, ["end " + a, "ack " + a])
+        h.advance(1)
+        XCTAssertEqual(h.host.hooks, ["end " + a, "ack " + a])
+    }
+
+    func testAnAcknowledgeOfALiveRecordOrAnUnknownIdRunsNoHook() {
+        let h = Harness()
+        let a = newId()
+        _ = h.call { $0.reportIncoming(id: a, extra: [:], reply: $1) }
+        XCTAssertTrue(succeeded(h.call { $0.acknowledge(id: a, kind: .ended, reply: $1) }))
+        XCTAssertTrue(succeeded(h.call { $0.acknowledge(id: self.newId(), kind: .ended, reply: $1) }))
+        XCTAssertTrue(h.host.hooks.isEmpty, "an ack before the end settles nothing")
+        h.run { _ = $0.performEnd(UUID(uuidString: a)!) }
+        XCTAssertEqual(h.host.hooks, ["end " + a], "the early ack did not pre-acknowledge the end")
+        _ = h.call { $0.acknowledge(id: a, kind: .ended, reply: $1) }
+        XCTAssertEqual(h.host.hooks, ["end " + a, "ack " + a])
+    }
+
+    func testAProviderResetSettlesEachEndOnItsOwnAck() {
+        let h = Harness()
+        let a = newId()
+        _ = h.call { $0.reportIncoming(id: a, extra: [:], reply: $1) }
+        _ = h.call { $0.answer(id: a, reply: $1) }
+        h.run { $0.didReset() }
+        XCTAssertEqual(h.host.hooks, ["answer " + a, "end " + a])
+        _ = h.call { $0.acknowledge(id: a, kind: .ended, reply: $1) }
+        XCTAssertEqual(h.host.hooks, ["answer " + a, "end " + a, "ack " + a])
+    }
+
+    func testIdsWithoutARecordHaveNeitherHook() {
+        let h = Harness()
+        // A push the app could not read: a fresh UUID reported and ended, no record.
+        h.pushDelegate.decision = .reportAndFail
+        h.run { _ in h.push.handle(payload: [:], mustReport: true) {} }
+        // An end before the report (design §4.1).
+        _ = h.call { $0.endCall(id: self.newId(), cause: .remoteEnded, reply: $1) }
+        // A start CallKit refused (D-17).
+        h.calls.error = TestError()
+        _ = h.call { $0.startOutgoing(id: self.newId(), label: nil, reply: $1) }
+        h.advance(40)
+        XCTAssertTrue(h.host.hooks.isEmpty)
+    }
+
+    // SnowChat P4 review 3: the end hook runs before a session the plugin owns
+    // (V3) goes off and before the ended event — the host's background task
+    // exists before the process can lose its audio.
+    func testTheEndHookRunsBeforeAnOwnedSessionGoesOffAndBeforeTheEvent() {
+        let h = Harness()
+        let a = newId()
+        h.provider.reportError = { _ in TestError() }
+        _ = h.call { $0.reportIncoming(id: a, extra: [:], reply: $1) }
+        XCTAssertTrue(succeeded(h.call { $0.answer(id: a, reply: $1) }))
+        XCTAssertEqual(h.audio.active, [true], "a V3 record owns its session")
+        var activeAtEnd: [Bool]?
+        var stepsAtEnd: [String]?
+        var eventsAtEnd: Int?
+        h.host.onEnd = { [unowned h] in
+            activeAtEnd = h.audio.active
+            stepsAtEnd = h.host.steps
+            eventsAtEnd = h.events.count
+        }
+        let eventsBefore = h.events.count
+        _ = h.call { $0.endCall(id: a, cause: .endedByApp, reply: $1) }
+        XCTAssertEqual(activeAtEnd, [true], "the session was still on when the host heard of the end")
+        XCTAssertEqual(stepsAtEnd, ["activate"], "no deactivate step before the end hook")
+        XCTAssertEqual(eventsAtEnd, eventsBefore, "the ended event is posted after the hook")
+        XCTAssertEqual(h.audio.active, [true, false])
+        XCTAssertEqual(h.host.steps, ["activate", "deactivate"])
+        XCTAssertEqual(h.events.last?["cause"] as? String, "endedByApp")
+        XCTAssertEqual(h.host.hooks, ["answer " + a, "end " + a])
+    }
+
+    func testAHostWithoutTheHookStillGetsItsEnd() {
+        let h = Harness()
+        let old = HostWithoutAckHook()
+        h.controller.host = old
+        let a = newId()
+        _ = h.call { $0.reportIncoming(id: a, extra: [:], reply: $1) }
+        h.run { _ = $0.performEnd(UUID(uuidString: a)!) }
+        _ = h.call { $0.acknowledge(id: a, kind: .ended, reply: $1) }
+        XCTAssertEqual(old.ended, 1)
     }
 }

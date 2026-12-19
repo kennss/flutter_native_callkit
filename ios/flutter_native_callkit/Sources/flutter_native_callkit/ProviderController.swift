@@ -7,7 +7,13 @@
 // @author      Kennt Kim
 // @company     Calida Lab
 // @created     2026-12-18
-// @lastUpdated 2026-12-19 (device P2: a mute perform that changes nothing sends no event; design 7th: one CallSession per call; a 10 s watchdog answers every CallKit request;
+// @lastUpdated 2026-12-19 (SnowChat P4 review 3: finish() runs the host's end hook first — before a session the
+//              plugin owns (V3) goes off and before the ended event — so the host's background task exists before the
+//              process can lose its audio assertion; SnowChat P4 device test, background end: the host hears when an end is settled —
+//              nativeCallKitEndAcknowledged on the app's acknowledge of the end, or when its tombstone expires
+//              unacknowledged; SnowChat P4 review round 2: a second report of a live incoming id — the app's or the
+//              push's — adds the extra entries the record lacks, mergeExtra; P4 review M-2: a push report CallKit refuses for another reason keeps its record with
+//              systemUi false, as a socket report does — V3 applies whatever path reported first; device P2: a mute perform that changes nothing sends no event; design 7th: one CallSession per call; a 10 s watchdog answers every CallKit request;
 //              a mute already asked for joins that request; the pairing rule lives in AudioPairing and a
 //              didDeactivate re-arms the fallback of a live call; reportConnected needs an answer; a label
 //              change bumps seq; the same outgoing id takes only a new label)
@@ -18,6 +24,9 @@
 //  - ProviderController.performAnswer / performStart / performEnd / performMute: CallKit actions (true = fulfil)
 //  - ProviderController.didActivate / didDeactivate / routeDidChange / didReset / timedOut: system callbacks
 //  - ProviderController.reportFromPush(id:extra:done:): rule 4 of design §6.1 (a new call from a push)
+//  - ProviderController.mergeExtra(_:_:): a second report of a live incoming id adds the extra it lacks
+//  - ProviderController.settleDropped(_:): ends dropped unacknowledged with their tombstone → the host's
+//    nativeCallKitEndAcknowledged
 //  - ProviderController.reportAndEnd(reason:done:): report a fresh UUID and end it at once, no event
 //  - ProviderController.reportExisting(_:done:): report a live UUID again to meet the PushKit obligation
 //  - ProviderDelegateAdapter: CXProviderDelegate → ProviderController
@@ -155,10 +164,13 @@ final class ProviderController {
         check()
         switch store.admit(id: id) {
         case .sameLive:
-            if store.live(id)?.direction != .incoming {
+            guard let live = store.live(id), live.direction == .incoming else {
                 // The id is a live outgoing call: not this incoming call.
                 reply(.failure(.busy))
-            } else if let add = sessions[id]?.add {
+                return
+            }
+            mergeExtra(live, extra)
+            if let add = sessions[id]?.add {
                 // CallKit has not answered the first report yet: same result for
                 // both; after the watchdog, the same refusal until CallKit answers.
                 if add.settled { reply(.failure(.platformRefused)) } else { add.join(reply) }
@@ -171,7 +183,7 @@ final class ProviderController {
             Log.info("report refused: busy")
             reply(.failure(.busy))
         case .new:
-            newIncoming(id: id, extra: extra, fromPush: false) { result in reply(result) }
+            newIncoming(id: id, extra: extra) { result in reply(result) }
         }
     }
 
@@ -451,14 +463,15 @@ final class ProviderController {
 
     func acknowledge(id: String, kind: AckKind, reply: @escaping Reply) {
         check()
-        store.acknowledge(id, kind: kind)
+        let outcome = store.acknowledge(id, kind: kind)
         hub.purge(known: store.hasCall, now: now())
         reply(.success(nil))
+        if outcome == .endAcknowledged { host?.nativeCallKitEndAcknowledged(callId: id) }
     }
 
     func calls() -> [[String: Any]] {
         check()
-        store.expire(now: now())
+        settleDropped(store.expire(now: now()))
         return store.snapshots()
     }
 
@@ -593,9 +606,22 @@ final class ProviderController {
 
     // MARK: - Push paths (design §6.1)
 
+    /// A second report of a live incoming call — the other path's (the push's
+    /// after the app's, or the reverse) — adds the extra entries the record
+    /// lacks (Docs/PROTOCOL.md §2). Entries the record has keep their values;
+    /// entries that would take it past the limit are not added. A change
+    /// bumps seq.
+    func mergeExtra(_ r: CallRecord, _ extra: [String: String]) {
+        check()
+        let missing = extra.filter { r.extra[$0.key] == nil }
+        guard !missing.isEmpty, r.extra.count + missing.count <= CallIds.maxExtraEntries else { return }
+        r.extra.merge(missing) { current, _ in current }
+        r.bump()
+    }
+
     func reportFromPush(id: String, extra: [String: String], done: @escaping () -> Void) {
         check()
-        newIncoming(id: id, extra: extra, fromPush: true) { _ in done() }
+        newIncoming(id: id, extra: extra) { _ in done() }
     }
 
     /// Reports a fresh UUID and ends it at once, without a record or event.
@@ -644,7 +670,7 @@ final class ProviderController {
         return { request.settle(.success(nil)) }
     }
 
-    private func newIncoming(id: String, extra: [String: String], fromPush: Bool, done reply: @escaping Reply) {
+    private func newIncoming(id: String, extra: [String: String], done reply: @escaping Reply) {
         guard let uuid = UUID(uuidString: id) else {
             reply(.failure(.invalidId))
             return
@@ -690,11 +716,11 @@ final class ProviderController {
                     case .alreadyExists:
                         // CallKit still knows this UUID: an id seen before (I-1).
                         self.finish(r, cause: .failed)
-                    case .other where fromPush:
-                        // No app code asked for this call: nobody would ring it.
-                        self.finish(r, cause: .failed)
                     case .other:
-                        // V3 (design §5): the record stays, with no system UI.
+                        // V3 (design §5), whichever path reported first: the
+                        // record stays with no system UI — the app reads the
+                        // invite and rings it on its own screen; the ring timer
+                        // still ends it as unanswered.
                         r.bump()
                     }
                     return
@@ -801,9 +827,15 @@ final class ProviderController {
         }
     }
 
-    /// Ends a live record once (I-10); its session goes with it.
+    /// Ends a live record once (I-10); its session goes with it. The host
+    /// hears of the end first (PROTOCOL §7): a host that keeps the process
+    /// running for the app's end handling (a background task) holds it before
+    /// a session the plugin owns (V3) goes off — losing the audio could let
+    /// iOS suspend a backgrounded app before the task exists — and before the
+    /// app can see the end.
     private func finish(_ r: CallRecord, cause: EndCause) {
         guard let cur = store.live(r.id), cur === r else { return }
+        host?.nativeCallKitCallDidEnd(callId: r.id)
         if let s = sessions.removeValue(forKey: r.id) {
             s.cancelTimers()
             // Requests still waiting for CallKit: the call is over.
@@ -827,7 +859,6 @@ final class ProviderController {
         }
         let t = store.end(r, cause: cause, now: now())
         hub.post(CallEventWire.ended(t), id: t.id, now: now())
-        host?.nativeCallKitCallDidEnd(callId: r.id)
         Log.info("ended \(r.tag) \(cause.rawValue)")
         scheduleExpiry()
     }
@@ -835,9 +866,18 @@ final class ProviderController {
     private func scheduleExpiry() {
         _ = scheduler.after(CallStore.endedLifetime + 0.1) { [weak self] in
             guard let self else { return }
-            self.store.expire(now: self.now())
+            self.settleDropped(self.store.expire(now: self.now()))
             self.hub.purge(known: self.store.hasCall, now: self.now())
         }
+    }
+
+    /// Ends whose tombstone expired before the app acknowledged them: the
+    /// plugin drops them, and the host learns they are settled (PROTOCOL §7) —
+    /// a background task held for the app's handling ends with them.
+    private func settleDropped(_ ids: [String]) {
+        guard !ids.isEmpty else { return }
+        Log.info("ends dropped unacknowledged: \(ids.count)")
+        for id in ids { host?.nativeCallKitEndAcknowledged(callId: id) }
     }
 
     private func startToneIfReady(_ r: CallRecord) {

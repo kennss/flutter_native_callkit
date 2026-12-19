@@ -6,13 +6,17 @@
 // @author      Kennt Kim
 // @company     Calida Lab
 // @created     2026-12-18
-// @lastUpdated 2026-12-18 (design 7th: what reportAndFail reports, push rule 1)
+// @lastUpdated 2026-12-19 (SnowChat P4 device test, background end: the host hook nativeCallKitEndAcknowledged —
+//              the app acknowledged a call's end, or the plugin dropped it unacknowledged after 35 s; design 8th
+//              L-1/L-2: PreferredSampleRate and PreferredIOBufferDuration keys; the VoIP token PushKit already holds
+//              is read at start)
 //
 // @functions
 //  - NativeCallKit.start(pushDelegate:hostDelegate:): call from application(_:didFinishLaunchingWithOptions:)
 //    before it returns; creates the CXProvider and the PKPushRegistry
 //  - NativeCallKitPushDelegate.nativeCallKitDecide(_:): the app reads a VoIP push (synchronous, on the plugin queue)
-//  - NativeCallKitHostDelegate: audio steps for RTCAudioSession, answer and end hooks (on the plugin queue)
+//  - NativeCallKitHostDelegate: audio steps for RTCAudioSession, answer, end and end-acknowledged hooks (on the
+//    plugin queue); nativeCallKitEndAcknowledged has an empty default (an additive requirement)
 //  - NativeCallKitConfiguration.load(from:): the Info.plist dictionary "NativeCallKit"
 //  - CallKitCore: queue, store, hub, provider controller, push controller — one per process
 //
@@ -61,8 +65,23 @@ public protocol NativeCallKitHostDelegate: AnyObject {
     /// An incoming call was answered (by the user or the system). A good place
     /// to begin one background task for the call. Plugin queue.
     func nativeCallKitDidAnswer(callId: String)
-    /// The call ended (any cause). End the call's background task. Plugin queue.
+    /// The call ended (any cause). Plugin queue. The app has not handled the
+    /// end yet: a host that keeps the process running for the app (a
+    /// background task) keeps it until nativeCallKitEndAcknowledged.
     func nativeCallKitCallDidEnd(callId: String)
+    /// The end of the call is settled (Docs/PROTOCOL.md §7): the app
+    /// acknowledged it (acknowledge(id, ended)), or the plugin dropped it
+    /// unacknowledged with its tombstone, 35 s after the end. Exactly once per
+    /// call that had nativeCallKitCallDidEnd, always after it; never for an id
+    /// that had no end hook. No end is settled at once — every end waits for
+    /// the app or for those 35 s. Plugin queue.
+    func nativeCallKitEndAcknowledged(callId: String)
+}
+
+public extension NativeCallKitHostDelegate {
+    /// Empty by default, so a host written before this hook still builds; a
+    /// host that holds a background task across the end implements it.
+    func nativeCallKitEndAcknowledged(callId: String) {}
 }
 
 /// Read from the Info.plist dictionary "NativeCallKit" (Docs/PROTOCOL.md §6).
@@ -73,6 +92,9 @@ struct NativeCallKitConfiguration {
     var iconTemplateImage: String?
     var ringbackSound: String?
     var busySound: String?
+    /// Audio session preferences while a call holds it (hertz, seconds).
+    var preferredSampleRate: Double
+    var preferredIOBufferDuration: TimeInterval
 
     static func load(from bundle: Bundle) -> NativeCallKitConfiguration {
         let dict = bundle.object(forInfoDictionaryKey: "NativeCallKit") as? [String: Any] ?? [:]
@@ -85,8 +107,19 @@ struct NativeCallKitConfiguration {
             ringtoneSound: dict["RingtoneSound"] as? String,
             iconTemplateImage: dict["IconTemplateImage"] as? String,
             ringbackSound: dict["RingbackSound"] as? String,
-            busySound: dict["BusySound"] as? String
+            busySound: dict["BusySound"] as? String,
+            preferredSampleRate: Self.bounded(dict["PreferredSampleRate"], default: 48_000, 8_000...48_000),
+            preferredIOBufferDuration: Self.bounded(dict["PreferredIOBufferDuration"], default: 0.02, 0.002...0.1)
         )
+    }
+
+    /// A number from Info.plist inside its range; anything else is the default.
+    static func bounded(_ value: Any?, default fallback: Double, _ range: ClosedRange<Double>) -> Double {
+        guard let n = (value as? NSNumber)?.doubleValue, range.contains(n) else {
+            if value != nil { Log.error("NativeCallKit value out of range, default used") }
+            return fallback
+        }
+        return n
     }
 
     /// Fixed values (I-4): no recents, audio only, one call, generic handles.
@@ -151,7 +184,8 @@ final class CallKitCore {
             hub: hub,
             provider: provider,
             callController: CallKitController(queue: queue),
-            audio: SystemAudioSession(),
+            audio: SystemAudioSession(sampleRate: config.preferredSampleRate,
+                                      ioBufferDuration: config.preferredIOBufferDuration),
             scheduler: QueueScheduler(queue: queue),
             tones: TonePlayer(config: config),
             now: Date.init
@@ -164,6 +198,13 @@ final class CallKitCore {
         registry = PKPushRegistry(queue: queue)
         registry.delegate = push
         registry.desiredPushTypes = [.voIP]
+        // A token PushKit already holds is valid now; didUpdate may not come
+        // again in this process (design §8.1 L-2).
+        let r = registry
+        let h = hub
+        queue.async {
+            if let token = r.pushToken(for: .voIP) { h.setVoipToken(PushController.hex(token)) }
+        }
         let q = queue
         let c = controller
         routeObserver = NotificationCenter.default.addObserver(

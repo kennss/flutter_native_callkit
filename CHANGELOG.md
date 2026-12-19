@@ -13,3 +13,19 @@
   is an enum.
 - Device tests (iPhone, Galaxy): iOS sends no MuteChanged for a CallKit mute perform that changes
   nothing — iOS performs an app-requested mute a second time.
+- Design 8th (SnowChat integration): iOS Info.plist keys PreferredSampleRate and PreferredIOBufferDuration;
+  the VoIP token PushKit already holds is read at start.
+- SnowChat P4 review (M-2): a PushKit report CallKit refuses for a reason other than filtered / already
+  known keeps its record with systemUi=false, like a report from the app (V3 applies whatever path
+  reported first); the ring time ends it as unanswered.
+- SnowChat P4 review round 2: a second report of a live incoming id (either platform; on iOS also a
+  PushKit report under rule 2) adds the extra entries the record lacks — existing entries keep their
+  values, nothing past 8 entries, seq +1 on a change (Docs/PROTOCOL.md §2). Before, a push's nonce was
+  lost when the app had reported the call first.
+- SnowChat P4 device test (iPhone 13, iOS 27, background end): new iOS host hook
+  `NativeCallKitHostDelegate.nativeCallKitEndAcknowledged(callId:)` (empty default implementation, additive) —
+  runs once per ended call, after `nativeCallKitCallDidEnd`, when the app acknowledges the end or when the
+  tombstone expires unacknowledged after 35 s (Docs/PROTOCOL.md §7). A host keeps a background task across that
+  window; before, a call declined from the lock screen of a backgrounded app was suspended before the app's own
+  end handling ran. `nativeCallKitCallDidEnd` is the first step of an end — before a session the plugin owns
+  (V3) goes off and before the `ended` event (SnowChat P4 review 3).

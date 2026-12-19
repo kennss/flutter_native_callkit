@@ -6,7 +6,8 @@
 // @author      Kennt Kim
 // @company     Calida Lab
 // @created     2026-12-18
-// @lastUpdated 2026-12-18 (design 7th: rule 1 handles another live call like rule 3, and reports nothing when
+// @lastUpdated 2026-12-19 (SnowChat P4 review round 2: rule 2 adds the push's extra entries the live record lacks).
+//              Earlier 2026-12-18 (design 7th: rule 1 handles another live call like rule 3, and reports nothing when
 //              the push needs no report)
 //
 // @functions
@@ -90,7 +91,9 @@ final class PushController: NSObject, PKPushRegistryDelegate {
             return
         }
         if let r = store.live(callId) {
-            // Rule 2: the socket path reported it first.
+            // Rule 2: the socket path reported it first. The push's extra (its
+            // nonce) joins the record (P4 review round 2).
+            if r.direction == .incoming { controller.mergeExtra(r, extra) }
             guard mustReport else {
                 Log.info("push for a live call, not reported (mustReport false)")
                 done()

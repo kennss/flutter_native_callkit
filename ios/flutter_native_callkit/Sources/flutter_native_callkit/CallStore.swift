@@ -6,7 +6,9 @@
 // @author      Kennt Kim
 // @company     Calida Lab
 // @created     2026-12-18
-// @lastUpdated 2026-12-18 (design 7th: knows(_:) removed — nothing outside the tests read it)
+// @lastUpdated 2026-12-19 (SnowChat P4 device test, background end: acknowledge says whether it settled a pending
+//              end, expire returns the ends it dropped unacknowledged — the host's end-acknowledged hook; design 7th:
+//              knows(_:) removed — nothing outside the tests read it)
 //
 // @functions
 //  - CallStore.live(_:) / liveRecord / tombstone(_:) / isRecentlyEnded(_:): lookups
@@ -14,13 +16,25 @@
 //  - CallStore.insert(_:) / remove(_:): records
 //  - CallStore.end(_:cause:now:): record → tombstone + recently-ended; returns the tombstone
 //  - CallStore.rememberEnded(_:now:): an id ended before it was known (late invite, design §4.1)
-//  - CallStore.acknowledge(_:kind:): clear a pending ack; a tombstone with none left is removed
-//  - CallStore.expire(now:): drop tombstones and recently-ended ids older than 35 s
+//  - CallStore.acknowledge(_:kind:): clear a pending ack; a tombstone with none left is removed. AckOutcome
+//    endAcknowledged = the tombstone's pending end was cleared by this call
+//  - CallStore.expire(now:): drop tombstones and recently-ended ids older than 35 s; returns the ids whose end was
+//    still unacknowledged (dropped now)
 //  - CallStore.hasCall(_:): the id has a record or a tombstone (the app may still need its events)
 //  - CallStore.snapshots(): live records then tombstones, as wire maps
 //
 
 import Foundation
+
+/// What an acknowledge changed (the host's end-acknowledged hook, PROTOCOL §7).
+enum AckOutcome: Equatable {
+    /// Nothing knows the id.
+    case unknown
+    /// The id is known; no pending end was cleared by this acknowledge.
+    case known
+    /// The tombstone's pending end was cleared now: the app handled the end.
+    case endAcknowledged
+}
 
 /// Why a report or a start may not go ahead.
 enum Admission: Equatable {
@@ -122,26 +136,36 @@ final class CallStore {
         recentlyEnded[id] = now
     }
 
-    /// Returns false when nothing knows the id.
+    /// A live record never has a pending end (it is added at the end), so
+    /// only a tombstone's acknowledge can settle one — once.
     @discardableResult
-    func acknowledge(_ id: String, kind: AckKind) -> Bool {
+    func acknowledge(_ id: String, kind: AckKind) -> AckOutcome {
         check()
         if let r = records[id] {
             r.pendingAcks.remove(kind)
-            return true
+            return .known
         }
         if var t = tombstones[id] {
-            t.pendingAcks.remove(kind)
+            let cleared = t.pendingAcks.remove(kind) != nil
             tombstones[id] = t.pendingAcks.isEmpty ? nil : t
-            return true
+            return cleared && kind == .ended ? .endAcknowledged : .known
         }
-        return recentlyEnded[id] != nil
+        return recentlyEnded[id] != nil ? .known : .unknown
     }
 
-    func expire(now: Date) {
+    /// Returns the ids of the tombstones dropped with their end still
+    /// unacknowledged, oldest end first — the plugin drops those ends now.
+    @discardableResult
+    func expire(now: Date) -> [String] {
         check()
-        tombstones = tombstones.filter { now.timeIntervalSince($0.value.endedAt) < Self.endedLifetime }
+        var dropped: [Tombstone] = []
+        tombstones = tombstones.filter { entry in
+            let keep = now.timeIntervalSince(entry.value.endedAt) < Self.endedLifetime
+            if !keep && entry.value.pendingAcks.contains(.ended) { dropped.append(entry.value) }
+            return keep
+        }
         recentlyEnded = recentlyEnded.filter { now.timeIntervalSince($0.value) < Self.endedLifetime }
+        return dropped.sorted { $0.endedAt < $1.endedAt }.map(\.id)
     }
 
     /// A record or a tombstone: the app may still need this call's events. A
