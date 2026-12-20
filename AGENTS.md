@@ -11,10 +11,10 @@ It replaces `flutter_callkit_incoming` in SnowChat (an E2EE messenger), but has 
 SnowChat-specific code: anything app-specific comes in through configuration
 (`Info.plist` / manifest `meta-data` / resources) or through the Dart API.
 
-- License: Apache-2.0 (`LICENSE`, `NOTICE`). The repository is private for now and will be made public.
+- License: Apache-2.0 (`LICENSE`, `NOTICE`). Public since 2026-12-21.
 - Owner and sole author: Kennt Kim (Calida Lab).
-- Status: design 7th revision (independent review X-01…X-10 implemented, with unit and emulator tests);
-  next are the device tests (P2 iPhone, P3 Android), then SnowChat integration (P4).
+- Status: 0.1.0 — design 8th revision; device tests (P2 iPhone, P3 Android) and the SnowChat integration (P4) done;
+  in production in SnowChat since build 1031 (2026-12-21).
 
 ## The design is the specification
 
@@ -23,7 +23,8 @@ and change the design first when the code has to differ from it.
 
 - Design: `SnowChat-voip/Documentation/TO-DO/2026-12-18-native-callkit-design.md` (owner's private
   repository; written in Korean). Audit reports and investigations sit next to it in
-  `2026-12-18-native-callkit/`. A public English copy goes to `Docs/` before this repository is made public.
+  `2026-12-18-native-callkit/`. The public contract is `Docs/PROTOCOL.md`; the English edition of the design is
+  `Docs/DESIGN.md` (keep it in step when the design changes).
 - Confirmation tests behind each decision are in the design's §15.4 (S-1 … S-14). The probe apps that ran
   them are in `probes/` (not part of the plugin, never shipped).
 
