@@ -222,7 +222,27 @@ cd example/android && ./gradlew :flutter_native_callkit:testDebugUnitTest   # An
 ```
 
 iOS XCTests run in the example app's scheme on a simulator. CI runs all three, plus `dart format` and `flutter analyze`, on every push and pull request. What unit tests cannot cover was
-tested on devices (iPhone 13, iPad Pro, Galaxy, emulators API 35/36).
+tested on devices (see Support).
+
+## Support
+
+**Tested on.** This plugin was built and tested while shipping a real messenger, on:
+
+- iPhone 13 and iPad Pro, iOS / iPadOS 27
+- Samsung Galaxy (SM-S731B), One UI 9 / Android 17
+- the stock Android emulator, API 35 and 36
+
+The minimum versions above (iOS 15, Android 8.0) are what the code allows, not what was tested on a device.
+
+**Other devices.** I can only test on the devices above. Issues about other phones are fixed only when the problem
+reproduces on an iPhone, a Galaxy or the stock emulator; otherwise they are closed. Pull requests that make other
+devices work are welcome when they come with a test, name the device and OS version you tested on, and keep the
+existing tests passing.
+
+**Security guarantees.** The privacy rules of this plugin (nothing in the call log, no call data in logs or on disk,
+lock-screen screens protected from screenshots) hold only as far as the operating system honours the platform APIs
+it uses. Android builds that change Telecom, notifications, window security or logging — some vendor ROMs, custom
+ROMs, rooted phones — are outside them.
 
 ## Security
 
