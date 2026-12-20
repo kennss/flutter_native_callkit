@@ -1,4 +1,14 @@
 # Changelog
+- Android incoming screen (SnowChat device test 2026-12-21, Galaxy): layout `nck_incoming_call` — the app's own
+  icon, the label, round Decline / Answer at the bottom; colours in `res/values/colors.xml` (`nck_*`, overridable
+  like the strings). Before, two DeviceDefault Buttons that One UI drew as overlapping grey pills in the middle of the
+  screen, where a hand picking the phone up touched Decline.
+- Android proximity screen-off (SnowChat B-7, 2026-12-21): while the live call is on the earpiece and not ringing in,
+  the plugin holds PROXIMITY_SCREEN_OFF_WAKE_LOCK, so an ear no longer presses the call screen. A route leaving the
+  earpiece turns the screen on at once; after the end it comes on when the phone leaves the ear. One rule in
+  CallController.applyProximity. iOS needs nothing: CallKit already turns the screen off (device test).
+- Android 8.0 (API 26): the plugin's Activities no longer call setShowWhenLocked / setTurnScreenOn (API 27), which
+  threw NoSuchMethodError; they set the window flags there.
 
 ## 0.1.0 (unreleased)
 

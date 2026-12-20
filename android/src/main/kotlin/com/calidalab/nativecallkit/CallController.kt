@@ -6,7 +6,9 @@
  * @author      Kennt Kim
  * @company     Calida Lab
  * @created     2026-12-18
- * @lastUpdated 2026-12-19 (SnowChat P4 review round 2: a second report of a live incoming id adds the extra
+ * @lastUpdated 2026-12-21 (proximity: applyProximity holds the proximity screen-off while the live call is on the
+ *              earpiece and not ringing in, from changed() and onRoute — design 2026-12-21-call-proximity-design.md
+ *              §3). Earlier 2026-12-19 (SnowChat P4 review round 2: a second report of a live incoming id adds the extra
  *              entries the record lacks — the push nonce a cancel push is matched with, when the app reported
  *              first). Earlier 2026-12-18 (design 7th: one CallSession per call, the record ends before Telecom is disconnected,
  *              outgoing adds share the first result, an error while showing ends the call failed,
@@ -24,6 +26,7 @@
  *  - PlatformPort / SchedulerPort / AudioPort: what the controller asks of Android (fakes in tests)
  *  - HostState / MutableHostState: the host activity, read live (HostTracker in the app, a settable one in tests)
  *  - CallSession: the plumbing of one call's requests in flight (design §7.7)
+ *  - CallController.applyProximity(): the proximity screen-off follows wantsProximity of the live call (Proximity.kt)
  */
 
 package com.calidalab.nativecallkit
@@ -111,6 +114,7 @@ class CallController(
     private val ringer: RingerPort,
     private val tones: TonePort,
     private val audio: AudioPort,
+    private val proximity: ProximityPort,
     private val scheduler: SchedulerPort,
     private val scope: CoroutineScope,
     private val clock: () -> Long,
@@ -149,7 +153,24 @@ class CallController(
     }
 
     private fun changed() {
+        applyProximity()
         observers.toList().forEach { it() }
+    }
+
+    /** What the proximity port was last told; the port is called only when the rule's answer changes. */
+    private var proximityHeld = false
+
+    /**
+     * The one place the proximity screen-off follows the call (proximity design §3.2): every state change goes
+     * through changed(), a route change through onRoute. A route leaving the earpiece turns the screen on at
+     * once; a call that ended lets it come on when the phone leaves the ear.
+     */
+    private fun applyProximity() {
+        val live = store.liveRecord
+        val want = wantsProximity(live)
+        if (want == proximityHeld) return
+        proximityHeld = want
+        if (want) proximity.hold() else proximity.release(screenOnNow = live != null)
     }
 
     /** Once per process and only with no call alive (A-03). */
@@ -495,6 +516,7 @@ class CallController(
             r.route = route
             r.bump()
             hub.post(CallEventWire.routeChanged(r, route), r.id, clock())
+            applyProximity()
         }
 
         override fun onMuted(muted: Boolean) {

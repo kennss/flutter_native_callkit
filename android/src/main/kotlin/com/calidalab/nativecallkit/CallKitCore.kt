@@ -6,7 +6,8 @@
  * @author      Kennt Kim
  * @company     Calida Lab
  * @created     2026-12-18
- * @lastUpdated 2026-12-18 (design 7th: the controller reads the host state live from HostTracker)
+ * @lastUpdated 2026-12-21 (the controller gets AndroidProximity — proximity design §3.3). Earlier 2026-12-18 (design 7th:
+ *              the controller reads the host state live from HostTracker)
  *
  * @functions
  *  - CallKitCore.get(context): the process core (created on first use with the application context)
@@ -79,6 +80,7 @@ class CallKitCore private constructor(context: Context) {
             ringer = Ringer(context, config),
             tones = TonePlayer(context, config),
             audio = SystemAudio(context),
+            proximity = AndroidProximity(context),
             scheduler = HandlerScheduler(),
             scope = scope,
             clock = SystemClock::elapsedRealtime,

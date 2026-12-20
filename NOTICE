@@ -11,3 +11,7 @@ studied as a reference; any code taken from it is listed below with its
 copyright notice.
 
 Code taken from other projects: none.
+
+Icons: the Answer and Decline glyphs (android/src/main/res/drawable/nck_ic_call.xml,
+nck_ic_call_end.xml) are the path data of Material Icons "call" and "call_end",
+Copyright Google LLC, Apache License 2.0 (https://github.com/google/material-design-icons).

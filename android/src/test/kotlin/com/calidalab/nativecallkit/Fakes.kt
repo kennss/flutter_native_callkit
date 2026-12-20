@@ -5,12 +5,13 @@
  * @author      Kennt Kim
  * @company     Calida Lab
  * @created     2026-12-18
- * @lastUpdated 2026-12-18 (design 7th: generated ids, a settable host, a reentrant disconnect, a platform that
+ * @lastUpdated 2026-12-21 (FakeProximity — proximity design §5). Earlier 2026-12-18 (design 7th: generated ids, a settable host, a reentrant disconnect, a platform that
  *              throws while showing)
  *
  * @functions
  *  - FakeTelecom / FakeControl: addCall records the events object; the test drives Telecom
  *  - FakePlatform: records foreground requests (kind, mic) in order with the other calls
+ *  - FakeProximity: records hold / release (now or when the phone leaves the ear)
  *  - ManualScheduler: timers fired by advance(ms)
  *  - Rig: a CallController wired to the fakes, with its events and helpers
  */
@@ -145,6 +146,17 @@ class FakeAudio : AudioPort {
     }
 }
 
+/** Records the proximity calls: "hold", "release:now", "release:far". */
+class FakeProximity : ProximityPort {
+    val calls = mutableListOf<String>()
+    override fun hold() {
+        calls.add("hold")
+    }
+    override fun release(screenOnNow: Boolean) {
+        calls.add(if (screenOnNow) "release:now" else "release:far")
+    }
+}
+
 class ManualScheduler : SchedulerPort {
     private class Timer(val at: Long, val block: () -> Unit) {
         var cancelled = false
@@ -180,6 +192,7 @@ class Rig(ringSeconds: Int = 35) {
     val ringer = FakeRinger()
     val tones = FakeTones()
     val audio = FakeAudio()
+    val proximity = FakeProximity()
     val scheduler = ManualScheduler()
     val host = MutableHostState()
     val controller = CallController(
@@ -190,6 +203,7 @@ class Rig(ringSeconds: Int = 35) {
         ringer = ringer,
         tones = tones,
         audio = audio,
+        proximity = proximity,
         scheduler = scheduler,
         scope = CoroutineScope(Dispatchers.Unconfined),
         clock = { scheduler.now },

@@ -8,11 +8,14 @@
  * @author      Kennt Kim
  * @company     Calida Lab
  * @created     2026-12-18
- * @lastUpdated 2026-12-18 (design 7th: the 60 s close is cleared when the Activity goes, so an ended
- *              Activity is not held for it)
+ * @lastUpdated 2026-12-21 (showOverLock: the window flags on API 26, where setShowWhenLocked / setTurnScreenOn
+ *              do not exist — lint NewApi, the screens threw NoSuchMethodError on Android 8.0; the incoming screen is the layout nck_incoming_call — the app's icon, the label,
+ *              round Decline / Answer at the bottom; before, two DeviceDefault Buttons that One UI drew as
+ *              overlapping grey pills in the middle of the screen). Earlier 2026-12-18 (design 7th: the 60 s
+ *              close is cleared when the Activity goes, so an ended Activity is not held for it)
  *
  * @functions
- *  - IncomingCallActivity: the ringing screen — label from memory only, Answer / Decline
+ *  - IncomingCallActivity: the ringing screen (layout nck_incoming_call) — label from memory only, Answer / Decline
  *  - AnswerActivity: answers from the notification while visible, opens the host, closes once the host resumed
  *  - DeclineActivity: ends the call at once; opens the host only when no main engine is alive (S-4 cold)
  *  - declineFromScreen(activity, controller, id): the decline of both screens; opens the host from the visible
@@ -22,15 +25,15 @@
 package com.calidalab.nativecallkit
 
 import android.app.Activity
-import android.graphics.Color
+import android.graphics.Outline
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.view.Gravity
+import android.view.View
+import android.view.ViewOutlineProvider
 import android.view.WindowManager
-import android.widget.Button
-import android.widget.LinearLayout
+import android.widget.ImageView
 import android.widget.TextView
 
 /** An answering screen gives up waiting for the host after this long. */
@@ -46,9 +49,25 @@ private class CloseTimer(activity: Activity) {
     fun clear() = handler.removeCallbacks(close)
 }
 
+/**
+ * Shows the Activity over the keyguard. setShowWhenLocked / setTurnScreenOn are API 27; on Android 8.0 (API 26,
+ * the plugin's minSdk) they do not exist — calling them threw NoSuchMethodError there — and the window flags do
+ * the same.
+ */
+@Suppress("DEPRECATION")
+private fun Activity.showOverLock(turnScreenOn: Boolean) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+        setShowWhenLocked(true)
+        if (turnScreenOn) setTurnScreenOn(true)
+    } else {
+        var flags = WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED
+        if (turnScreenOn) flags = flags or WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+        window.addFlags(flags)
+    }
+}
+
 private fun Activity.secureOverLock() {
-    setShowWhenLocked(true)
-    setTurnScreenOn(true)
+    showOverLock(turnScreenOn = true)
     window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
     if (Build.VERSION.SDK_INT >= 33) setRecentsScreenshotEnabled(false)
 }
@@ -64,44 +83,31 @@ class IncomingCallActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         secureOverLock()
-        val col = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            setBackgroundColor(Color.rgb(20, 24, 32))
-            setPadding(48, 48, 48, 48)
+        setContentView(R.layout.nck_incoming_call)
+        label = findViewById(R.id.nck_label)
+        findViewById<ImageView>(R.id.nck_app_icon)?.let { showAppIcon(it) }
+        findViewById<View>(R.id.nck_answer)?.setOnClickListener {
+            val r = controller.ringingCall ?: return@setOnClickListener finish()
+            answering = true
+            controller.answerFromUi(r.id)
+            timer.start()
+            refresh()
         }
-        label = TextView(this).apply {
-            textSize = 26f
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
+        findViewById<View>(R.id.nck_decline)?.setOnClickListener {
+            controller.ringingCall?.let { declineFromScreen(this@IncomingCallActivity, controller, it.id) }
+            finish()
         }
-        col.addView(label)
-        col.addView(TextView(this).apply {
-            text = getString(R.string.nck_incoming)
-            textSize = 16f
-            setTextColor(Color.LTGRAY)
-            gravity = Gravity.CENTER
-        })
-        col.addView(Button(this).apply {
-            text = getString(R.string.nck_answer)
-            setOnClickListener {
-                val r = controller.ringingCall ?: return@setOnClickListener finish()
-                answering = true
-                controller.answerFromUi(r.id)
-                timer.start()
-                refresh()
-            }
-        })
-        col.addView(Button(this).apply {
-            text = getString(R.string.nck_decline)
-            setOnClickListener {
-                controller.ringingCall?.let { declineFromScreen(this@IncomingCallActivity, controller, it.id) }
-                finish()
-            }
-        })
-        setContentView(col)
         controller.observe(observer)
         refresh()
+    }
+
+    /** The host app's own launcher icon, clipped to a circle — the screen names the app, never the caller's face. */
+    private fun showAppIcon(view: ImageView) {
+        view.setImageDrawable(packageManager.getApplicationIcon(applicationInfo))
+        view.outlineProvider = object : ViewOutlineProvider() {
+            override fun getOutline(v: View, outline: Outline) = outline.setOval(0, 0, v.width, v.height)
+        }
+        view.clipToOutline = true
     }
 
     /** Re-reads the record: closes when the call is answered or over. */
@@ -132,7 +138,7 @@ class AnswerActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setShowWhenLocked(true)
+        showOverLock(turnScreenOn = false)
         val id = intent.getStringExtra(CallNotifications.EXTRA_ID)
         val r = id?.let { controller.store.live(it) }
         if (r == null) {
@@ -164,7 +170,7 @@ class DeclineActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // Runs over the keyguard: Decline and Hang up need no unlock (§7.4).
-        setShowWhenLocked(true)
+        showOverLock(turnScreenOn = false)
         val core = CallKitCore.get(this)
         val controller = core.controller
         val id = intent.getStringExtra(CallNotifications.EXTRA_ID)

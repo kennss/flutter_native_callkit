@@ -8,7 +8,9 @@
  * @author      Kennt Kim
  * @company     Calida Lab
  * @created     2026-12-18
- * @lastUpdated 2026-12-18
+ * @lastUpdated 2026-12-21 (the incoming screen's buttons are found by id — layout nck_incoming_call; a11: the
+ *              screen shows the app icon and the label, both buttons are named for TalkBack, Answer answers; a12: on
+ *              API 26 the screen shows over the lock with the window flags)
  *
  * @functions
  *  - LiveRig: a CallController with fake Telecom over the real AndroidPlatform, CallService and notifications,
@@ -29,8 +31,8 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.telecom.DisconnectCause
 import android.view.View
-import android.view.ViewGroup
-import android.widget.Button
+import android.widget.ImageView
+import android.widget.TextView
 import androidx.test.core.app.ApplicationProvider
 import java.util.UUID
 import kotlinx.coroutines.CoroutineScope
@@ -64,6 +66,7 @@ class LiveRig(val context: Context) {
         ringer = FakeRinger(),
         tones = FakeTones(),
         audio = FakeAudio(),
+        proximity = FakeProximity(),
         scheduler = scheduler,
         scope = CoroutineScope(Dispatchers.Unconfined),
         clock = { scheduler.now },
@@ -150,12 +153,6 @@ class NotificationPathTest {
     }
 
     private fun host() = Robolectric.buildActivity(Activity::class.java).create()
-
-    private fun buttons(v: View): List<Button> = when (v) {
-        is Button -> listOf(v)
-        is ViewGroup -> (0 until v.childCount).flatMap { buttons(v.getChildAt(it)) }
-        else -> emptyList()
-    }
 
     /** getLaunchIntentForPackage resolves, as it does in an app. */
     private fun addLauncher() {
@@ -336,14 +333,46 @@ class NotificationPathTest {
         r2.ringing()
         r2.start()
         val screen = Robolectric.buildActivity(IncomingCallActivity::class.java).create().get()
-        val decline = buttons(screen.window.decorView).first { it.text == context.getString(R.string.nck_decline) }
-        decline.performClick()
+        screen.findViewById<View>(R.id.nck_decline).performClick()
         shadowOf(android.os.Looper.getMainLooper()).idle()
         assertEquals("declinedByUser", r2.events.last()["cause"])
         assertNotNull(
             "the full-screen Decline with no main engine opens no host: the sealed call_end is never sent",
             shadowOf(screen).nextStartedActivity,
         )
+    }
+
+    @Test
+    fun a11_theIncomingScreenShowsTheAppIconAndTheLabelAndItsAnswerAnswers() {
+        val r = rig()
+        r.ringing()
+        r.start()
+        val screen = Robolectric.buildActivity(IncomingCallActivity::class.java).create().get()
+        assertEquals(
+            context.getString(R.string.nck_anonymous_label),
+            screen.findViewById<TextView>(R.id.nck_label).text.toString(),
+        )
+        assertNotNull("the app's own icon", screen.findViewById<ImageView>(R.id.nck_app_icon).drawable)
+        assertEquals(context.getString(R.string.nck_answer), screen.findViewById<View>(R.id.nck_answer).contentDescription)
+        assertEquals(context.getString(R.string.nck_decline), screen.findViewById<View>(R.id.nck_decline).contentDescription)
+        screen.findViewById<View>(R.id.nck_answer).performClick()
+        shadowOf(android.os.Looper.getMainLooper()).idle()
+        assertTrue("Answer answers the ringing call", r.events.any { it["kind"] == "answered" })
+    }
+
+    @Test
+    @Config(sdk = [26])
+    fun a12_onAndroid8TheScreensShowOverTheLockWithTheWindowFlags() {
+        // API 26 has no Activity.setShowWhenLocked / setTurnScreenOn: calling them threw NoSuchMethodError.
+        val r = rig()
+        r.ringing()
+        r.start()
+        val screen = Robolectric.buildActivity(IncomingCallActivity::class.java).create().get()
+        val flags = screen.window.attributes.flags
+        @Suppress("DEPRECATION")
+        assertTrue(flags and android.view.WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED != 0)
+        @Suppress("DEPRECATION")
+        assertTrue(flags and android.view.WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON != 0)
     }
 
     @Test

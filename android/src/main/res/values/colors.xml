@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Incoming screen colours. An app overrides any of them with a colour of the same name, as it does the strings. -->
+<resources>
+    <color name="nck_incoming_background_top">#FF1B2433</color>
+    <color name="nck_incoming_background_bottom">#FF0B0F16</color>
+    <color name="nck_incoming_text">#FFFFFFFF</color>
+    <color name="nck_incoming_text_secondary">#B3FFFFFF</color>
+    <color name="nck_answer">#FF1DB954</color>
+    <color name="nck_decline">#FFE5383B</color>
+</resources>

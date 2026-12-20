@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Decline / Answer diameter: well above the 48 dp touch target, the size phone apps use. -->
+    <dimen name="nck_call_button">72dp</dimen>
+</resources>

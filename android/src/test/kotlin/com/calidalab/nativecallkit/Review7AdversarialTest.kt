@@ -7,7 +7,7 @@
  * @author      Kennt Kim
  * @company     Calida Lab
  * @created     2026-12-18
- * @lastUpdated 2026-12-18
+ * @lastUpdated 2026-12-21 (the controller takes a ProximityPort)
  *
  * @functions
  *  - Review7AdversarialTest: controller sequences on the fakes of Fakes.kt
@@ -405,7 +405,7 @@ class Review7PlatformTest {
         val telecom = FakeTelecom()
         val scheduler = ManualScheduler()
         val controller = CallController(
-            config, "Test Call", telecom, platform, FakeRinger(), FakeTones(), FakeAudio(), scheduler,
+            config, "Test Call", telecom, platform, FakeRinger(), FakeTones(), FakeAudio(), FakeProximity(), scheduler,
             CoroutineScope(Dispatchers.Unconfined), { scheduler.now }, MutableHostState(),
         )
         val first = newId()
