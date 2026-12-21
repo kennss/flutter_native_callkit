@@ -1,4 +1,11 @@
 # Changelog
+
+## 1.0.0 (2026-12-21)
+
+First stable release. The API and wire protocol in [Docs/PROTOCOL.md](Docs/PROTOCOL.md) are stable: a breaking change
+comes only with 2.0.0. In production in SnowChat 1.0.0+1031 on Android and iPhone. Tested devices and the support
+policy: README, Support.
+
 - Android incoming screen (SnowChat device test 2026-12-21, Galaxy): layout `nck_incoming_call` — the app's own
   icon, the label, round Decline / Answer at the bottom; colours in `res/values/colors.xml` (`nck_*`, overridable
   like the strings). Before, two DeviceDefault Buttons that One UI drew as overlapping grey pills in the middle of the
@@ -14,7 +21,7 @@
 - Android 8.0 (API 26): the plugin's Activities no longer call setShowWhenLocked / setTurnScreenOn (API 27), which
   threw NoSuchMethodError; they set the window flags there.
 
-## 0.1.0 (unreleased)
+### Before 1.0 (development, not released)
 
 - First version: CallKit + PushKit on iOS, core-telecom on Android (design 6th revision).
 - Design 7th revision (independent review X-01…X-10): Android collects a call's Telecom flows outside

@@ -5,10 +5,10 @@ Native call screens for Flutter messengers: **CallKit + PushKit on iOS**, **Jetp
 One call at a time, every action naming its call by id, nothing written to the system call log, and the
 platform owning the audio session.
 
-> **Status: 0.1.0.** In production in [SnowChat](https://github.com/kennss/SnowChat-Client), an end-to-end
-> encrypted messenger, on Android and iPhone since December 2026. Not published on pub.dev yet; the API may
-> still change before 1.0. The contract is [Docs/PROTOCOL.md](Docs/PROTOCOL.md); the design behind it is
-> [Docs/DESIGN.md](Docs/DESIGN.md).
+> **Status: 1.0.0** (2026-12-21). In production in [SnowChat](https://github.com/kennss/SnowChat-Client), an
+> end-to-end encrypted messenger, on Android and iPhone. The API is stable: a breaking change comes only with a new
+> major version. The contract is [Docs/PROTOCOL.md](Docs/PROTOCOL.md); the design behind it is
+> [Docs/DESIGN.md](Docs/DESIGN.md). Changes: [CHANGELOG.md](CHANGELOG.md).
 
 ## Why this exists
 
@@ -64,14 +64,14 @@ Not included: video calls, group calls, holding or swapping calls, DTMF.
 
 ## Install
 
-Not on pub.dev yet. Add it as a git dependency, pinned to a commit:
+Not on pub.dev. Add it as a git dependency, pinned to a release tag or, stricter, to its commit:
 
 ```yaml
 dependencies:
   flutter_native_callkit:
     git:
       url: https://github.com/kennss/flutter_native_callkit.git
-      ref: <commit sha>
+      ref: v1.0.0          # or the tag's commit sha
 ```
 
 ## iOS setup

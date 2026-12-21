@@ -23,4 +23,4 @@ could do with it.
 
 ## Supported versions
 
-Only the latest commit on `main` gets fixes before 1.0.
+Fixes go to `main` and the next 1.x release. Older releases are not patched: update to the latest 1.x.

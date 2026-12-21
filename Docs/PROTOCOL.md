@@ -1,6 +1,6 @@
 # flutter_native_callkit — wire protocol and record rules
 
-Status: normative for 0.1.0. The 7th revision of the design (2026-12-18, independent review X-01…X-10) changes
+Status: normative for 1.x (1.0.0, 2026-12-21; a breaking change to it needs a new major version). The 7th revision of the design (2026-12-18, independent review X-01…X-10) changes
 the rules marked "(7th)" below; the code follows in the same change set. The design behind it is the owner's design
 document (Korean, in the owner's private repository); its English edition is [DESIGN.md](DESIGN.md). Section numbers below (§n) and "design §n" in code comments refer to it.
 When this file and the design disagree, stop and ask the owner.
