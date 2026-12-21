@@ -10,7 +10,8 @@
  * @created     2026-12-18
  * @lastUpdated 2026-12-21 (the incoming screen's buttons are found by id — layout nck_incoming_call; a11: the
  *              screen shows the app icon and the label, both buttons are named for TalkBack, Answer answers; a12: on
- *              API 26 the screen shows over the lock with the window flags)
+ *              API 26 the screen shows over the lock with the window flags; a13: removing a plugin screen's task does
+ *              not end the call, swiping the app away does — B-8)
  *
  * @functions
  *  - LiveRig: a CallController with fake Telecom over the real AndroidPlatform, CallService and notifications,
@@ -373,6 +374,26 @@ class NotificationPathTest {
         assertTrue(flags and android.view.WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED != 0)
         @Suppress("DEPRECATION")
         assertTrue(flags and android.view.WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON != 0)
+    }
+
+
+    @Test
+    fun a13_removingAPluginScreensTaskDoesNotEndTheCallButSwipingTheAppDoes() {
+        // B-8: answered from a Bluetooth headset while locked, the incoming screen
+        // finished before the host opened; Android removed its task and called the
+        // service's onTaskRemoved, which ended the call as the user's.
+        val r = rig()
+        r.ringing()
+        val s = r.start()
+        r.telecom.events().onAnswer()
+        for (screen in listOf(IncomingCallActivity::class.java, AnswerActivity::class.java, DeclineActivity::class.java)) {
+            s.onTaskRemoved(Intent(context, screen))
+        }
+        assertFalse(r.kinds().contains("ended"))
+        val app = context.packageManager.getLaunchIntentForPackage(context.packageName)
+            ?: Intent(Intent.ACTION_MAIN).setComponent(ComponentName(context.packageName, "com.example.MainActivity"))
+        s.onTaskRemoved(app)
+        assertEquals("endedByUser", r.events.last()["cause"])
     }
 
     @Test

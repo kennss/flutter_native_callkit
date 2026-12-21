@@ -8,8 +8,8 @@
  * @author      Kennt Kim
  * @company     Calida Lab
  * @created     2026-12-18
- * @lastUpdated 2026-12-18 (design 7th: the placeholder notification uses the plugin's own id, a refused update
- *              of the notification is logged, not thrown)
+ * @lastUpdated 2026-12-21 (onTaskRemoved ignores the tasks of the plugin's own screens: answering from a Bluetooth
+ *              headset while locked removed the incoming screen's task and ended the call — B-8)
  *
  * @functions
  *  - CallService.request(context, request, onMic): apply now if running, else start the service
@@ -18,7 +18,9 @@
  *  - CallService.postWithoutService(nm, request): the notification with no foreground service (no CallStyle)
  *  - CallService.onStartCommand: applies every request made while it started (one start per service start);
  *    a start from the notification's decline / hang up ends that call (design §7.4)
- *  - CallService.onTaskRemoved(): a call under way ends as the user's (design §4.3)
+ *  - CallService.onTaskRemoved(rootIntent): a call under way ends as the user's (design §4.3), unless the task
+ *    removed is one of the plugin's own screens (isPluginScreen)
+ *  - isPluginScreen(rootIntent): whether a task's root is IncomingCallActivity, AnswerActivity or DeclineActivity
  */
 
 package com.calidalab.nativecallkit
@@ -204,6 +206,12 @@ class CallService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
+        // Android calls this for every task of the package that goes away, the
+        // plugin's own screens included (ActiveServices.cleanUpServices matches by
+        // package). Answered from a Bluetooth headset while locked, the incoming
+        // screen finishes before the host opens and its task is removed: that is
+        // not the user swiping the app away (B-8).
+        if (isPluginScreen(rootIntent)) return
         CallKitCore.get(this).controller.onTaskRemoved()
     }
 
@@ -211,4 +219,17 @@ class CallService : Service() {
         if (instance === this) instance = null
         super.onDestroy()
     }
+}
+
+/** The plugin's own screens: each runs in a task of its own (taskAffinity), never the app's. */
+private val PLUGIN_SCREENS = setOf(
+    IncomingCallActivity::class.java.name,
+    AnswerActivity::class.java.name,
+    DeclineActivity::class.java.name,
+)
+
+/** Whether a removed task's root is one of the plugin's own screens (onTaskRemoved). */
+internal fun isPluginScreen(rootIntent: Intent?): Boolean {
+    val name: String = rootIntent?.component?.className ?: return false
+    return name in PLUGIN_SCREENS
 }

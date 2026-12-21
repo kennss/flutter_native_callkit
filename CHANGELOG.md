@@ -7,6 +7,10 @@
   the plugin holds PROXIMITY_SCREEN_OFF_WAKE_LOCK, so an ear no longer presses the call screen. A route leaving the
   earpiece turns the screen on at once; after the end it comes on when the phone leaves the ear. One rule in
   CallController.applyProximity. iOS needs nothing: CallKit already turns the screen off (device test).
+- Android Bluetooth answer while locked (SnowChat B-8, 2026-12-21, Galaxy + Galaxy Buds): the call ended 0.1 s after
+  it was answered. The incoming screen finished before the host opened, Android removed its task and called the
+  service's onTaskRemoved (it does for every task of the package), and the plugin read that as the app swiped away.
+  onTaskRemoved now ignores tasks rooted at the plugin's own screens (isPluginScreen).
 - Android 8.0 (API 26): the plugin's Activities no longer call setShowWhenLocked / setTurnScreenOn (API 27), which
   threw NoSuchMethodError; they set the window flags there.
 
