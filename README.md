@@ -1,5 +1,10 @@
 # flutter_native_callkit
 
+[![ci](https://github.com/kennss/flutter_native_callkit/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/kennss/flutter_native_callkit/actions/workflows/ci.yml)
+[![release](https://img.shields.io/github/v/release/kennss/flutter_native_callkit)](https://github.com/kennss/flutter_native_callkit/releases)
+[![license](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+![platforms](https://img.shields.io/badge/platforms-iOS%2015%2B%20%7C%20Android%208%2B-lightgrey)
+
 Native call screens for Flutter messengers: **CallKit + PushKit on iOS**, **Jetpack Core-Telecom on Android**.
 
 One call at a time, every action naming its call by id, nothing written to the system call log, and the
@@ -9,6 +14,24 @@ platform owning the audio session.
 > end-to-end encrypted messenger, on Android and iPhone. The API is stable: a breaking change comes only with a new
 > major version. The contract is [Docs/PROTOCOL.md](Docs/PROTOCOL.md); the design behind it is
 > [Docs/DESIGN.md](Docs/DESIGN.md). Changes: [CHANGELOG.md](CHANGELOG.md).
+
+## Screens
+
+On iPhone the plugin uses the system CallKit screens, the same ones a phone call shows. On Android an incoming call is
+a call-style notification and the plugin's own full screen:
+
+| iPhone, locked (CallKit) | Android, full screen (also over the lock screen) | Android, answering |
+|---|---|---|
+| <img src="Docs/images/ios-incoming-locked.png" width="200" alt="iPhone lock screen: CallKit incoming call with slide to answer"> | <img src="Docs/images/android-incoming-screen.png" width="200" alt="Android full-screen incoming call with the app icon, the label, Decline and Answer"> | <img src="Docs/images/android-incoming-answer.gif" width="200" alt="Reporting an incoming call, opening the full screen and answering it"> |
+
+Android, app in use:
+
+<img src="Docs/images/android-incoming-notification.png" width="400" alt="Android heads-up call notification with Decline and Answer">
+
+The iPhone picture is SnowChat 1031 with the caller's name replaced. The Android pictures are the example app on the
+stock emulator (API 36): the label is the anonymous default because the example sets none, and the icon is the host
+app's. Colours, strings and the layout can be overridden (see below). The plugin's Android screens block screenshots
+(`FLAG_SECURE`), so those were captured from the emulator host, not on the device.
 
 ## Why this exists
 
