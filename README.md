@@ -87,7 +87,13 @@ Not included: video calls, group calls, holding or swapping calls, DTMF.
 
 ## Install
 
-Not on pub.dev. Add it as a git dependency, pinned to a release tag or, stricter, to its commit:
+From [pub.dev](https://pub.dev/packages/flutter_native_callkit):
+
+```bash
+flutter pub add flutter_native_callkit
+```
+
+Or as a git dependency pinned to a release tag or, stricter, to its commit:
 
 ```yaml
 dependencies:

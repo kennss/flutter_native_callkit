@@ -4,7 +4,23 @@ description: >-
   One call at a time, by id; private by default; tested.
 version: 1.0.0
 repository: https://github.com/kennss/flutter_native_callkit
-publish_to: none
+issue_tracker: https://github.com/kennss/flutter_native_callkit/issues
+documentation: https://github.com/kennss/flutter_native_callkit/blob/main/Docs/PROTOCOL.md
+topics:
+  - callkit
+  - voip
+  - telecom
+  - pushkit
+  - calls
+screenshots:
+  - description: iPhone lock screen, a CallKit incoming call
+    path: Docs/images/ios-incoming-locked.png
+  - description: Android full-screen incoming call, also shown over the lock screen
+    path: Docs/images/android-incoming-screen.png
+  - description: Android, from an incoming call to answering it
+    path: Docs/images/android-incoming-answer.gif
+  - description: Android call notification while the app is in use
+    path: Docs/images/android-incoming-notification.png
 
 environment:
   sdk: ^3.11.0

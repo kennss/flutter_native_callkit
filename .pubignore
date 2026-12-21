@@ -1,0 +1,35 @@
+# What the pub.dev package leaves out. A .pubignore replaces .gitignore for this
+# directory, so the .gitignore rules are repeated here.
+.dart_tool/
+.packages
+.pub/
+build/
+pubspec.lock
+.flutter-plugins
+.flutter-plugins-dependencies
+.idea/
+*.iml
+.vscode/
+.DS_Store
+.gradle/
+local.properties
+**/android/captures/
+*.keystore
+*.jks
+**/ios/Pods/
+**/ios/.symlinks/
+**/ios/Flutter/Generated.xcconfig
+**/ios/Flutter/flutter_export_environment.sh
+xcuserdata/
+**/android/.cxx/
+**/ios/Flutter/ephemeral/
+.build/
+.swiftpm/
+
+# Repository-only: probe apps, CI, hooks and the contributor instructions.
+probes/
+scripts/
+.github/
+AGENTS.md
+CLAUDE.md
+CONVENTIONS.md
