@@ -5,17 +5,20 @@
  * @author      Kennt Kim
  * @company     Calida Lab
  * @created     2026-12-18
- * @lastUpdated 2026-12-18 (design 7th: NOTIFICATION_ID_BASE)
+ * @lastUpdated 2026-12-21 (1.1.0: ACCENT_COLOR takes a color resource or a color value; it crashed the start on a
+ *              value). Earlier 2026-12-18 (design 7th: NOTIFICATION_ID_BASE)
  *
  * @functions
  *  - CallKitConfig.load(context): meta-data com.calidalab.nativecallkit.* with defaults
  *  - notificationIdBase: the first of the plugin's notification ids (base…base+CALL_IDS, design §7.1)
+ *  - accentColor(context, raw): ACCENT_COLOR as a color resource (android:resource) or a color value (android:value)
  */
 
 package com.calidalab.nativecallkit
 
 import android.content.Context
 import android.content.pm.PackageManager
+import android.content.res.Resources
 import android.os.Bundle
 
 data class CallKitConfig(
@@ -44,6 +47,25 @@ data class CallKitConfig(
          * "no notification" and startForeground refuses it) to Int.MAX_VALUE.
          * Anything else is a configuration error: one log line and the default.
          */
+        /**
+         * ACCENT_COLOR as written in the manifest: android:resource="@color/…" gives a resource id,
+         * android:value="#RRGGBB" gives the color itself. 0 (absent) → none. A resource that is a
+         * color → its value; an id of another type (a drawable, say) → a configuration error: one
+         * log line and none; anything else is the color value. Before 1.1.0 a value went to
+         * getColor and the plugin failed to start.
+         */
+        fun accentColor(context: Context, raw: Int): Int? {
+            if (raw == 0) return null
+            val type = try {
+                context.resources.getResourceTypeName(raw)
+            } catch (e: Resources.NotFoundException) {
+                return raw
+            }
+            if (type == "color") return context.getColor(raw)
+            Diag.error("ACCENT_COLOR is a $type resource, not a color: none used")
+            return null
+        }
+
         fun notificationIdBase(configured: Int): Int {
             if (configured >= 1 && configured <= Int.MAX_VALUE - CallNotifications.CALL_IDS) return configured
             Diag.error("NOTIFICATION_ID_BASE out of range, default used")
@@ -59,7 +81,7 @@ data class CallKitConfig(
             }
             val seconds = meta.getInt(PREFIX + "RING_SECONDS", 35).coerceIn(5, 120)
             val icon = meta.getInt(PREFIX + "SMALL_ICON", 0).takeIf { it != 0 } ?: context.applicationInfo.icon
-            val color = meta.getInt(PREFIX + "ACCENT_COLOR", 0).takeIf { it != 0 }?.let { context.getColor(it) }
+            val color = accentColor(context, meta.getInt(PREFIX + "ACCENT_COLOR", 0))
             return CallKitConfig(
                 ringSeconds = seconds,
                 smallIcon = icon,

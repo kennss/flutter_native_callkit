@@ -1,11 +1,12 @@
 # AGENTS.md — flutter_native_callkit
 
 Instructions for any coding agent (Claude Code, Codex, Cursor, …) working in this repository.
+Integrating the plugin into another app instead? This file is not for you: follow `Docs/INTEGRATION.md`.
 Claude Code reads `CLAUDE.md`, which imports this file and `CONVENTIONS.md`.
 
 ## What this is
 
-A Flutter plugin that puts a messenger's voice/video calls on the system call UI:
+A Flutter plugin that puts a messenger's voice calls on the system call UI (no video, by design):
 **CallKit + PushKit on iOS**, **Jetpack `androidx.core:core-telecom` on Android**.
 It replaces `flutter_callkit_incoming` in SnowChat (an E2EE messenger), but has no
 SnowChat-specific code: anything app-specific comes in through configuration
@@ -13,7 +14,7 @@ SnowChat-specific code: anything app-specific comes in through configuration
 
 - License: Apache-2.0 (`LICENSE`, `NOTICE`). Public since 2026-12-21.
 - Owner and sole author: Kennt Kim (Calida Lab).
-- Status: 1.0.0 (2026-12-21; the API in Docs/PROTOCOL.md is stable, breaking it needs 2.0.0) — design 8th revision; device tests (P2 iPhone, P3 Android) and the SnowChat integration (P4) done;
+- Status: 1.1.0 (2026-12-21; the API in Docs/PROTOCOL.md is stable, breaking it needs 2.0.0) — design 8th revision; device tests (P2 iPhone, P3 Android) and the SnowChat integration (P4) done;
   in production in SnowChat since build 1031 (2026-12-21).
 
 ## The design is the specification
@@ -21,8 +22,9 @@ SnowChat-specific code: anything app-specific comes in through configuration
 The design document is the source of truth. Read the relevant section **before** changing code,
 and change the design first when the code has to differ from it.
 
-- Design: `SnowChat-voip/Documentation/TO-DO/2026-12-18-native-callkit-design.md` (owner's private
-  repository; written in Korean). Audit reports and investigations sit next to it in
+- Design: `Docs/DESIGN.md` — read this one if you are not the owner. The original is
+  `SnowChat-voip/Documentation/TO-DO/2026-12-18-native-callkit-design.md` (owner's private repository; written in
+  Korean). Audit reports and investigations sit next to it in
   `2026-12-18-native-callkit/`. The public contract is `Docs/PROTOCOL.md`; the English edition of the design is
   `Docs/DESIGN.md` (keep it in step when the design changes).
 - Confirmation tests behind each decision are in the design's §15.4 (S-1 … S-14). The probe apps that ran

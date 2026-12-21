@@ -37,7 +37,7 @@ jobs:
         run: |
           flutter pub get
           (cd example && flutter pub get)
-          dart format --line-length 120 --output=none --set-exit-if-changed lib test example/lib
+          dart format --output=none --set-exit-if-changed lib test example/lib
           flutter analyze --fatal-infos --fatal-warnings
           flutter test
       - name: Android unit tests

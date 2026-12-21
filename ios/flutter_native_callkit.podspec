@@ -3,7 +3,7 @@
 #
 Pod::Spec.new do |s|
   s.name             = 'flutter_native_callkit'
-  s.version          = '1.0.0'
+  s.version          = '1.1.0'
   s.summary          = 'Native call screens for Flutter messengers: CallKit + PushKit.'
   s.description      = 'CallKit + PushKit for Flutter messengers: one call at a time, by id, private by default.'
   s.homepage         = 'https://github.com/kennss/flutter_native_callkit'

@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.1.0 (2026-12-21)
+
+For integrators: everything an app needs is now in one guide, and the Android host setup is one call.
+
+- **`NativeCallKit.attachHost(activity)` (Android).** Registers the host Activity and shows it over the lock screen
+  exactly while the accept grant allows it — `setShowWhenLocked` on API 27+, `FLAG_SHOW_WHEN_LOCKED` on API 26 — and
+  drops its listener when the Activity is destroyed. The host code shown in the 1.0.0 README and example called
+  `setShowWhenLocked` on every API level, which does not exist on Android 8.0: a host copied from it crashes there.
+  Replace it with `attachHost`. `registerHost` and `acceptGrant` are unchanged.
+- **`ACCENT_COLOR` takes a color value** (`android:value="#RRGGBB"`) as well as a color resource. A value used to
+  stop the plugin from starting; another resource type (a drawable, say) is now one log line and no accent.
+- **Docs:** [Docs/INTEGRATION.md](Docs/INTEGRATION.md), the step-by-step guide for people and coding agents (the
+  push format, runtime permissions, the WebRTC audio rules, cold start, the release checklist, troubleshooting), and
+  [Docs/MIGRATING.md](Docs/MIGRATING.md) from flutter_callkit_incoming. The README states `minSdk = 26`, the Kotlin
+  imports, `RECORD_AUDIO` and the permissions the app asks for. Its iOS sample validates the id and the nonce and
+  forwards the four audio steps to WebRTC (1.0.0 left the body as a comment), and its event listener handles one
+  event at a time (a replayed answer and end of the same call no longer overlap). The push nonce is `pushNonce` in
+  every document and in the example. Snippets of files a Flutter app already has show only the lines to add. The
+  example has a README. pub.dev's documentation link points to the guide.
+- The formatter's line length (120) is set in `analysis_options.yaml`, so `dart format` formats the same way
+  everywhere, pub.dev's analysis included.
+
 ## 1.0.0 (2026-12-21)
 
 First stable release. The API and wire protocol in [Docs/PROTOCOL.md](Docs/PROTOCOL.md) are stable: a breaking change

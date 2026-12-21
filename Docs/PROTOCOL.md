@@ -1,9 +1,12 @@
 # flutter_native_callkit — wire protocol and record rules
 
-Status: normative for 1.x (1.0.0, 2026-12-21; a breaking change to it needs a new major version). The 7th revision of the design (2026-12-18, independent review X-01…X-10) changes
-the rules marked "(7th)" below; the code follows in the same change set. The design behind it is the owner's design
-document (Korean, in the owner's private repository); its English edition is [DESIGN.md](DESIGN.md). Section numbers below (§n) and "design §n" in code comments refer to it.
-When this file and the design disagree, stop and ask the owner.
+Status: normative for 1.x (1.1.0, 2026-12-21; a breaking change to it needs a new major version). This is the
+contract between the Dart API and the native code — for integrating the plugin into an app, read
+[INTEGRATION.md](INTEGRATION.md) first. The rules marked "(7th)" come from the design's 7th revision (2026-12-18,
+independent review X-01…X-10). The design behind it is [DESIGN.md](DESIGN.md) (the English edition of the author's
+design document); "design §n" here and in code comments refers to it. The code and this file are the contract:
+where they disagree with each other or with DESIGN.md, that is a bug in this repository. People: report it on the
+issue tracker. Coding agents: tell your user; do not file it yourself.
 
 ## 1. Channels
 
@@ -55,7 +58,7 @@ one and get its result (one system request). If the call ends meanwhile they all
 A `reportIncoming` of a live incoming id — from the app or, on iOS, a PushKit report under rule 2 of §6.1 —
 adds the extra entries the record lacks; entries it has keep their values, and entries that would take it past
 8 are not added; a change raises seq. The push's nonce thus reaches the record whichever path reported first
-(SnowChat P4 review round 2, 2026-12-19).
+(review, 2026-12-19).
 
 iOS, no CallKit completion within 10 s (7th, design §6.4) — the reply goes first, a late completion only
 updates state:
@@ -172,9 +175,9 @@ Android — `<meta-data>` in the app manifest's `<application>` and resources:
 
 | meta-data name | Type | Default |
 |---|---|---|
-| `com.calidalab.nativecallkit.RING_SECONDS` | integer | 35 |
+| `com.calidalab.nativecallkit.RING_SECONDS` | integer, clamped 5…120 | 35 |
 | `com.calidalab.nativecallkit.SMALL_ICON` | drawable resource | app icon |
-| `com.calidalab.nativecallkit.ACCENT_COLOR` | color resource | none |
+| `com.calidalab.nativecallkit.ACCENT_COLOR` | color resource (`android:resource`) or color value (`android:value="#RRGGBB"`, 1.1.0) | none |
 | `com.calidalab.nativecallkit.RINGTONE` | raw resource | default ringtone |
 | `com.calidalab.nativecallkit.RINGBACK` | raw resource | ToneGenerator TONE_SUP_RINGTONE |
 | `com.calidalab.nativecallkit.BUSY` | raw resource | ToneGenerator TONE_SUP_BUSY |
@@ -215,16 +218,16 @@ public protocol NativeCallKitHostDelegate: AnyObject {
 }
 ```
 
-**End-acknowledged hook** (SnowChat P4 device test, 2026-12-19): a call's end reaches the app as an `ended` event
-and the app still has work to do for it (SnowChat sends its call_end to the peer). iOS suspends a background app
-as soon as nothing keeps it running — on the device a decline from the lock screen was followed by suspension
-165 ms later, before the app's call_end left, and the caller rang to its timeout. The host keeps the process
+**End-acknowledged hook** (device test, 2026-12-19): a call's end reaches the app as an `ended` event and the app
+still has work to do for it (for example sending a hang-up to the peer). iOS suspends a background app as soon as
+nothing keeps it running — on the device a decline from the lock screen was followed by suspension 165 ms later,
+before the app's hang-up left, and the caller rang to its timeout. The host keeps the process
 running from `nativeCallKitCallDidEnd` to `nativeCallKitEndAcknowledged` (a background task), and the app
 acknowledges the end once it has handled it. Rules:
 
 - `nativeCallKitCallDidEnd(id)` is the first step of an end: before the plugin deactivates a session it owns (a record
-  CallKit refused, V3) and before the `ended` event — the host's background task exists before the process can lose
-  its audio or the app can acknowledge the end.
+  CallKit refused, design §6.3) and before the `ended` event — the host's background task exists before the process can
+  lose its audio or the app can acknowledge the end.
 - `nativeCallKitEndAcknowledged(id)` runs exactly once for each call that had `nativeCallKitCallDidEnd`, always
   after it, on the plugin queue: when `acknowledge(id, ended)` clears that tombstone's pending end, or — the app
   never acknowledged it — when the tombstone expires 35 s after the end (§3) and the plugin drops the end.
@@ -244,18 +247,22 @@ A didDeactivate closes whichever link is open (the session is off); if that call
 Android (host activity):
 
 ```kotlin
+NativeCallKit.attachHost(activity)                   // 1.1.0, in onCreate after super.onCreate: registerHost + the
+                                                     // window shows over the keyguard while the grant is not none
 NativeCallKit.registerHost(activity)                 // in onCreate; the plugin tracks resumed/destroyed
 NativeCallKit.acceptGrant(context): AcceptGrant      // state none|acceptPending|callUnderWay + listener (§7.3)
 ```
 
-The host calls `setShowWhenLocked(state != NONE)` from the grant listener. Notification buttons carry the id as
-an extra only; calls are told apart by request code. Answer → `AnswerActivity` and the full-screen intent →
-`IncomingCallActivity` (`PendingIntent.getActivity`). Decline and the ongoing call's Hang up go to the call
-service (`PendingIntent.getService`) while a host Activity is alive and not finishing — the lock screen asks
-no unlock for it — and to `DeclineActivity` (`getActivity`) otherwise, so the host opens and its engine can
-tell the caller; the notification is built again when the host comes or goes, and a service decline that
-arrives with no host only rebuilds it. A decline on `IncomingCallActivity` also opens the host when none is
-alive. Several host activities may be registered. None of the Activities hosts Flutter (I-11).
+`attachHost` applies the grant now and on every change — `setShowWhenLocked` on API 27+, `FLAG_SHOW_WHEN_LOCKED` on API
+26 — and drops its listener when the Activity is destroyed. A host that applies the grant itself calls `registerHost`
+and follows `acceptGrant` the same way (`setShowWhenLocked` does not exist on API 26). Notification buttons carry the id
+as an extra only; calls are told apart by request code. Answer → `AnswerActivity` and the full-screen intent →
+`IncomingCallActivity` (`PendingIntent.getActivity`). Decline and the ongoing call's Hang up go to the call service
+(`PendingIntent.getService`) while a host Activity is alive and not finishing — the lock screen asks no unlock for it —
+and to `DeclineActivity` (`getActivity`) otherwise, so the host opens and its engine can tell the caller; the
+notification is built again when the host comes or goes, and a service decline that arrives with no host only rebuilds
+it. A decline on `IncomingCallActivity` also opens the host when none is alive. Several host activities may be
+registered. None of the Activities hosts Flutter (I-11).
 
 ## 8. Logging (I-6)
 

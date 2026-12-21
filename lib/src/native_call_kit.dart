@@ -5,7 +5,8 @@
 /// @author      Kennt Kim
 /// @company     Calida Lab
 /// @created     2026-12-18
-/// @lastUpdated 2026-12-18 (design 7th: label / extra out of range is invalidArgument)
+/// @lastUpdated 2026-12-21 (reportConnecting doc: the state changes on Android too). Earlier 2026-12-18
+///              (design 7th: label / extra out of range is invalidArgument)
 ///
 /// @functions
 ///  - NativeCallKit methods: the API of design §5 — each method answers exactly once or throws CallKitException
@@ -146,7 +147,8 @@ abstract final class NativeCallKit {
     await _transport.invoke('startOutgoing', {'id': id, 'label': label});
   }
 
-  /// iOS: the outgoing call started connecting. Android: no effect.
+  /// The outgoing call started connecting: its state moves from dialing to
+  /// connecting (iOS also tells CallKit; Android has no system step for it).
   static Future<void> reportConnecting(String id) => _call('reportConnecting', id);
 
   /// The media is connected (iOS connectedAt, Android setActive). An incoming

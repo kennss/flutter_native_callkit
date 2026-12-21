@@ -6,11 +6,13 @@
  * @author      Kennt Kim
  * @company     Calida Lab
  * @created     2026-12-18
- * @lastUpdated 2026-12-21 (the controller gets AndroidProximity — proximity design §3.3). Earlier 2026-12-18 (design 7th:
- *              the controller reads the host state live from HostTracker)
+ * @lastUpdated 2026-12-21 (1.1.0: NativeCallKit.attachHost — register the host and follow the grant in one call,
+ *              HostLocks). Earlier 2026-12-21 (the controller gets AndroidProximity — proximity design §3.3); 2026-12-18
+ *              (design 7th: the controller reads the host state live from HostTracker)
  *
  * @functions
  *  - CallKitCore.get(context): the process core (created on first use with the application context)
+ *  - NativeCallKit.attachHost(activity): registerHost + the window follows the accept grant until destroyed (1.1.0)
  *  - NativeCallKit.registerHost(activity): the activity that hosts the main engine
  *  - NativeCallKit.acceptGrant(context): the lock-screen grant the host follows
  *  - AndroidPlatform: PlatformPort on CallService, CallNotifications and the Activities
@@ -39,7 +41,24 @@ import kotlinx.coroutines.SupervisorJob
 
 /** The native API for the host app (Docs/PROTOCOL.md §7). */
 object NativeCallKit {
-    /** Call from the host activity's onCreate: it hosts the main Flutter engine (design §7.4). */
+    /**
+     * The one call a host Activity needs (1.1.0): from its onCreate, after super.onCreate. Registers it
+     * as the host (registerHost) and shows its window over the keyguard exactly while the accept grant
+     * is not NONE — setShowWhenLocked on API 27+, FLAG_SHOW_WHEN_LOCKED on API 26 — until the Activity
+     * is destroyed. Calling it again for the same Activity only re-applies the grant.
+     */
+    @JvmStatic
+    fun attachHost(activity: Activity) {
+        val core = CallKitCore.get(activity)
+        core.tracker.register(activity)
+        core.hostLocks.attach(activity)
+    }
+
+    /**
+     * Call from the host activity's onCreate: it hosts the main Flutter engine (design §7.4). attachHost
+     * does this and the lock-screen handling; use registerHost alone only when the host applies the
+     * grant itself.
+     */
     @JvmStatic
     fun registerHost(activity: Activity) {
         CallKitCore.get(activity).tracker.register(activity)
@@ -69,6 +88,7 @@ class CallKitCore private constructor(context: Context) {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     val tracker = HostTracker()
     val controller: CallController
+    internal val hostLocks: HostLocks
 
     init {
         CallNotifications.channels(context)
@@ -87,7 +107,9 @@ class CallKitCore private constructor(context: Context) {
             host = tracker,
         )
         tracker.controller = controller
+        hostLocks = HostLocks(controller.grant)
         (context as Application).registerActivityLifecycleCallbacks(tracker)
+        context.registerActivityLifecycleCallbacks(hostLocks)
         controller.registerIfIdle()
     }
 }

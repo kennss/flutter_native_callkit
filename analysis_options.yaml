@@ -1,5 +1,10 @@
 include: package:flutter_lints/flutter.yaml
 
+# The line length lives here, not in a command-line flag, so every `dart format`
+# (CI, editors, pub.dev's package analysis) formats the same way.
+formatter:
+  page_width: 120
+
 analyzer:
   language:
     strict-casts: true
