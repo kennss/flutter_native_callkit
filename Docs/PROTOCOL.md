@@ -1,6 +1,6 @@
 # flutter_native_callkit — wire protocol and record rules
 
-Status: normative for 1.x (1.1.0, 2026-12-21; a breaking change to it needs a new major version). This is the
+Status: normative for 1.x (1.1.1, 2026-12-31; a breaking change to it needs a new major version). This is the
 contract between the Dart API and the native code — for integrating the plugin into an app, read
 [INTEGRATION.md](INTEGRATION.md) first. The rules marked "(7th)" come from the design's 7th revision (2026-12-18,
 independent review X-01…X-10). The design behind it is [DESIGN.md](DESIGN.md) (the English edition of the author's

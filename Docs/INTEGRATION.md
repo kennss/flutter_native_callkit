@@ -2,7 +2,7 @@
 
 The one document a developer or an AI coding agent follows, step by step, to add flutter_native_callkit to an app.
 
-Version: 1.1.0. Where 1.0.0 differs, the text says so; `attachHost` (step 3.2) and an `ACCENT_COLOR` colour value
+Version: 1.1.1. Where an earlier version differs, the text says so; `attachHost` (step 3.2) and an `ACCENT_COLOR` colour value
 need 1.1.0, so depend on `flutter_native_callkit: ^1.1.0`. The method, event and error reference is
 [PROTOCOL.md](PROTOCOL.md); the reasons behind each rule are in [DESIGN.md](DESIGN.md). You do not need either to
 integrate: every rule you must follow is in this file.
@@ -911,7 +911,7 @@ a decline. A user's `declinedByUser` / `endedByUser` is usually the moment to te
 
 Guard with `Platform.isIOS` / `Platform.isAndroid` (or `defaultTargetPlatform`).
 
-**Android, one incoming UI at a time.** While the incoming screen is in front, the plugin keeps the ringing
+**Android, one incoming UI at a time (1.1.1).** While the incoming screen is in front, the plugin keeps the ringing
 notification in the shade; when the user leaves the screen and the call still rings, the heads-up comes back. If your
 app is in front when a call comes, the heads-up waits 500 ms for `showIncomingScreen(id)`: call it as soon as you
 get `CallShown` (or `reportIncoming` returns) and no heads-up appears over the screen. If you do not call it, the

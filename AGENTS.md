@@ -14,7 +14,7 @@ SnowChat-specific code: anything app-specific comes in through configuration
 
 - License: Apache-2.0 (`LICENSE`, `NOTICE`). Public since 2026-12-21.
 - Owner and sole author: Kennt Kim (Calida Lab).
-- Status: 1.1.0 (2026-12-21; the API in Docs/PROTOCOL.md is stable, breaking it needs 2.0.0) — design 8th revision; device tests (P2 iPhone, P3 Android) and the SnowChat integration (P4) done;
+- Status: 1.1.1 (2026-12-31; the API in Docs/PROTOCOL.md is stable, breaking it needs 2.0.0) — design 8th revision; device tests (P2 iPhone, P3 Android) and the SnowChat integration (P4) done;
   in production in SnowChat since build 1031 (2026-12-21).
 
 ## The design is the specification
