@@ -11,7 +11,9 @@
  * @author      Kennt Kim
  * @company     Calida Lab
  * @created     2026-12-18
- * @lastUpdated 2026-12-18 (design 7th: CALL_IDS and NO_NOTIFICATION, the range of the plugin's notification ids)
+ * @lastUpdated 2026-12-30 (RINGING_QUIET on the ongoing channel, which shows no banner — design §7.2, one incoming
+ *              UI at a time). Earlier 2026-12-18 (design 7th: CALL_IDS and NO_NOTIFICATION, the range of the
+ *              plugin's notification ids)
  *
  * @functions
  *  - CallNotifications.channels(context): incoming (high, silent: the plugin rings) and ongoing channels
@@ -111,7 +113,10 @@ object CallNotifications {
     ): Notification {
         val label = context.getString(R.string.nck_anonymous_label)
         val person = Person.Builder().setName(label).setImportant(true).build()
-        val channel = if (kind == NotificationKind.RINGING) CHANNEL_INCOMING else CHANNEL_ONGOING
+        // On a phone in use only the incoming channel's importance (high) shows a banner, and it alone starts the
+        // full-screen intent.
+        val loud = kind == NotificationKind.RINGING
+        val channel = if (loud) CHANNEL_INCOMING else CHANNEL_ONGOING
         val b = NotificationCompat.Builder(context, channel)
             .setSmallIcon(config.smallIcon)
             .setCategory(NotificationCompat.CATEGORY_CALL)
@@ -121,7 +126,7 @@ object CallNotifications {
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
         config.accentColor?.let { b.setColor(it).setColorized(true) }
         when (kind) {
-            NotificationKind.RINGING -> {
+            NotificationKind.RINGING, NotificationKind.RINGING_QUIET -> {
                 val screen = activityIntent(context, notificationId, RC_FULL_SCREEN,
                     callIntent(context, IncomingCallActivity::class.java, id).addFlags(Intent.FLAG_ACTIVITY_NO_USER_ACTION))
                 val answer = activityIntent(context, notificationId, RC_ANSWER, callIntent(context, AnswerActivity::class.java, id))
@@ -129,8 +134,9 @@ object CallNotifications {
                 b.setStyle(NotificationCompat.CallStyle.forIncomingCall(person, decline, answer))
                     .setContentText(context.getString(R.string.nck_incoming))
                     .setContentIntent(screen)
+                    // Kept without a banner too: a CallStyle needs it when there is no foreground service.
                     .setFullScreenIntent(screen, true)
-                    .setPriority(NotificationCompat.PRIORITY_MAX)
+                    .setPriority(if (loud) NotificationCompat.PRIORITY_MAX else NotificationCompat.PRIORITY_DEFAULT)
             }
             NotificationKind.ONGOING -> {
                 val hangUp = endIntent(context, notificationId, id, hostAlive)

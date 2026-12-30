@@ -60,6 +60,11 @@ adds the extra entries the record lacks; entries it has keep their values, and e
 8 are not added; a change raises seq. The push's nonce thus reaches the record whichever path reported first
 (review, 2026-12-19).
 
+Android, one incoming UI at a time (design §7.2): the ringing notification shows no heads-up while the incoming screen
+is in front, nor for 500 ms after an incoming call is shown with the host resumed on a phone in use (display on, no
+lock screen; 2 s once `showIncomingScreen` was called) until the screen starts. When the user leaves the screen
+and the call still rings, the heads-up comes back (on the lock screen Android shows the notification's card instead).
+
 iOS, no CallKit completion within 10 s (7th, design §6.4) — the reply goes first, a late completion only
 updates state:
 

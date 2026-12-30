@@ -6,7 +6,7 @@
  * @author      Kennt Kim
  * @company     Calida Lab
  * @created     2026-12-18
- * @lastUpdated 2026-12-21 (1.1.0: NativeCallKit.attachHost — register the host and follow the grant in one call,
+ * @lastUpdated 2026-12-30 (AndroidPlatform.phoneInUse — design §7.2). Earlier 2026-12-21 (1.1.0: NativeCallKit.attachHost — register the host and follow the grant in one call,
  *              HostLocks). Earlier 2026-12-21 (the controller gets AndroidProximity — proximity design §3.3); 2026-12-18
  *              (design 7th: the controller reads the host state live from HostTracker)
  *
@@ -23,6 +23,7 @@ package com.calidalab.nativecallkit
 
 import android.app.Activity
 import android.app.Application
+import android.app.KeyguardManager
 import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
@@ -32,6 +33,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
 import java.lang.ref.WeakReference
@@ -237,6 +239,10 @@ class AndroidPlatform(
         Diag.error("incoming screen not opened: ${e.javaClass.simpleName}")
         false
     }
+
+    override fun phoneInUse(): Boolean =
+        context.getSystemService(PowerManager::class.java).isInteractive &&
+            !context.getSystemService(KeyguardManager::class.java).isKeyguardLocked
 
     override fun canUseFullScreenIntent(): Boolean =
         Build.VERSION.SDK_INT < 34 || nm.canUseFullScreenIntent()

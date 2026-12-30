@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- **Android: no notification banner over the incoming screen.** With the app in front, `showIncomingScreen` opened the
+  full screen while the heads-up of the same call stayed on top of it for the whole ring. The plugin now shows one at a
+  time: while the incoming screen is in front the notification stays in the shade, and the heads-up comes back when the
+  user leaves the screen with the call still ringing. An app in front that does not call `showIncomingScreen` gets the
+  heads-up 500 ms after the call is shown. No API change.
+
 ## 1.1.0 (2026-12-21)
 
 For integrators: everything an app needs is now in one guide, and the Android host setup is one call.

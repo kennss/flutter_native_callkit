@@ -5,7 +5,7 @@
  * @author      Kennt Kim
  * @company     Calida Lab
  * @created     2026-12-18
- * @lastUpdated 2026-12-21 (FakeProximity — proximity design §5). Earlier 2026-12-18 (design 7th: generated ids, a settable host, a reentrant disconnect, a platform that
+ * @lastUpdated 2026-12-30 (FakePlatform.inUse). Earlier 2026-12-21 (FakeProximity — proximity design §5). Earlier 2026-12-18 (design 7th: generated ids, a settable host, a reentrant disconnect, a platform that
  *              throws while showing)
  *
  * @functions
@@ -81,6 +81,7 @@ class FakePlatform(private val log: MutableList<String>) : PlatformPort {
     var stops = 0
     var hostLaunches = 0
     var incomingScreens = 0
+    var inUse = true
 
     override fun foreground(r: CallRecord, kind: NotificationKind, mic: Boolean, onMic: (Boolean) -> Unit) {
         if (failForeground) throw IllegalStateException("refused")
@@ -111,6 +112,7 @@ class FakePlatform(private val log: MutableList<String>) : PlatformPort {
         return true
     }
 
+    override fun phoneInUse() = inUse
     override fun canUseFullScreenIntent() = true
     override fun openFullScreenIntentSettings() = true
 }

@@ -7,7 +7,7 @@
  * @author      Kennt Kim
  * @company     Calida Lab
  * @created     2026-12-18
- * @lastUpdated 2026-12-21 (the controller takes a ProximityPort)
+ * @lastUpdated 2026-12-30 (CapturingPlatform.phoneInUse). Earlier 2026-12-21 (the controller takes a ProximityPort)
  *
  * @functions
  *  - Review7AdversarialTest: controller sequences on the fakes of Fakes.kt
@@ -387,6 +387,7 @@ private class CapturingPlatform(private val context: Context, private val config
     override fun stopForeground() = real.stopForeground()
     override fun launchHost() = true
     override fun openIncomingScreen() = true
+    override fun phoneInUse() = true
     override fun canUseFullScreenIntent() = true
     override fun openFullScreenIntentSettings() = true
 }

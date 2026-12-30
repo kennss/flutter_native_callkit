@@ -8,7 +8,8 @@
  * @author      Kennt Kim
  * @company     Calida Lab
  * @created     2026-12-18
- * @lastUpdated 2026-12-21 (showOverLock: the window flags on API 26, where setShowWhenLocked / setTurnScreenOn
+ * @lastUpdated 2026-12-30 (the incoming screen tells the controller when it is in front, so no banner lies over
+ *              it — design §7.2; finish() and the display's return, onDisplayBack). Earlier 2026-12-21 (showOverLock: the window flags on API 26, where setShowWhenLocked / setTurnScreenOn
  *              do not exist — lint NewApi, the screens threw NoSuchMethodError on Android 8.0; the incoming screen is the layout nck_incoming_call — the app's icon, the label,
  *              round Decline / Answer at the bottom; before, two DeviceDefault Buttons that One UI drew as
  *              overlapping grey pills in the middle of the screen). Earlier 2026-12-18 (design 7th: the 60 s
@@ -25,11 +26,16 @@
 package com.calidalab.nativecallkit
 
 import android.app.Activity
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Outline
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.view.View
 import android.view.ViewOutlineProvider
 import android.view.WindowManager
@@ -79,9 +85,15 @@ class IncomingCallActivity : Activity() {
     private var answering = false
     private val observer: () -> Unit = { refresh() }
     private val timer = CloseTimer(this)
+    /** This screen for the controller; the instance a rotation makes keeps it. */
+    private lateinit var token: Any
+    /** Registered from the pause with the display off until the screen is resumed. */
+    private var displayBack: BroadcastReceiver? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        @Suppress("DEPRECATION")
+        token = lastNonConfigurationInstance ?: Any()
         secureOverLock()
         setContentView(R.layout.nck_incoming_call)
         label = findViewById(R.id.nck_label)
@@ -100,6 +112,56 @@ class IncomingCallActivity : Activity() {
         controller.observe(observer)
         refresh()
     }
+
+    override fun onResume() {
+        super.onResume()
+        stopWaitingForDisplay()
+        if (!isFinishing) controller.onIncomingScreen(token, inFront = true)
+    }
+
+    /**
+     * Not onStop: after Home it comes only when the animation is over (0.5 s), and a power press in between would
+     * look like the display going off over this screen.
+     */
+    override fun onPause() {
+        if (!isChangingConfigurations) {
+            // The display went off: this stays the top of the lock screen and is back with the display. A banner now
+            // would turn the display on again.
+            if (getSystemService(PowerManager::class.java).isInteractive) {
+                controller.onIncomingScreen(token, inFront = false)
+            } else {
+                waitForDisplay()
+            }
+        }
+        super.onPause()
+    }
+
+    /** A closing screen does not count: a call that rings before Android has stopped it needs its own UI. */
+    override fun finish() {
+        controller.onIncomingScreen(token, inFront = false)
+        super.finish()
+    }
+
+    private fun waitForDisplay() {
+        if (displayBack != null) return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                stopWaitingForDisplay()
+                controller.onDisplayBack(token)
+            }
+        }
+        // A protected system broadcast: no export flag is asked for (Android 14).
+        registerReceiver(receiver, IntentFilter(Intent.ACTION_SCREEN_ON))
+        displayBack = receiver
+    }
+
+    private fun stopWaitingForDisplay() {
+        displayBack?.let { unregisterReceiver(it) }
+        displayBack = null
+    }
+
+    @Deprecated("Activity, no Fragment here", ReplaceWith("token"))
+    override fun onRetainNonConfigurationInstance(): Any = token
 
     /** The host app's own launcher icon, clipped to a circle — the screen names the app, never the caller's face. */
     private fun showAppIcon(view: ImageView) {
@@ -127,6 +189,8 @@ class IncomingCallActivity : Activity() {
     override fun onDestroy() {
         timer.clear()
         controller.unobserve(observer)
+        stopWaitingForDisplay()
+        if (!isChangingConfigurations) controller.onIncomingScreen(token, inFront = false)
         super.onDestroy()
     }
 }
@@ -186,7 +250,7 @@ class DeclineActivity : Activity() {
 internal fun declineFromScreen(activity: Activity, controller: CallController, id: String) {
     if (!controller.declineFromScreen(id)) return
     activity.packageManager.getLaunchIntentForPackage(activity.packageName)?.let {
-        runCatching { activity.startActivity(it.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)) }
+        runCatching { activity.startActivity(it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
             .onFailure { e -> Diag.error("host not opened: ${e.javaClass.simpleName}") }
     }
 }

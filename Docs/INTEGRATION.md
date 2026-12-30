@@ -911,6 +911,12 @@ a decline. A user's `declinedByUser` / `endedByUser` is usually the moment to te
 
 Guard with `Platform.isIOS` / `Platform.isAndroid` (or `defaultTargetPlatform`).
 
+**Android, one incoming UI at a time.** While the incoming screen is in front, the plugin keeps the ringing
+notification in the shade; when the user leaves the screen and the call still rings, the heads-up comes back. If your
+app is in front when a call comes, the heads-up waits 500 ms for `showIncomingScreen(id)`: call it as soon as you
+get `CallShown` (or `reportIncoming` returns) and no heads-up appears over the screen. If you do not call it, the
+heads-up follows.
+
 ### 6.10 Errors
 
 Every method throws `CallKitException` with a `CallKitErrorCode`:

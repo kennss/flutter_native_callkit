@@ -8,7 +8,8 @@
  * @author      Kennt Kim
  * @company     Calida Lab
  * @created     2026-12-18
- * @lastUpdated 2026-12-21 (onTaskRemoved ignores the tasks of the plugin's own screens: answering from a Bluetooth
+ * @lastUpdated 2026-12-30 (a refused move to another notification removes the one before — design §7.2).
+ *              Earlier 2026-12-21 (onTaskRemoved ignores the tasks of the plugin's own screens: answering from a Bluetooth
  *              headset while locked removed the incoming screen's task and ended the call — B-8)
  *
  * @functions
@@ -200,6 +201,13 @@ class CallService : Service() {
             } catch (e: RuntimeException) {
                 Diag.error("startForeground refused: ${e.javaClass.simpleName}")
             }
+        }
+        // Still in the foreground with another notification (a ringing call's before it got this one, or the last
+        // call's): its buttons are dead, and only leaving the foreground removes it.
+        if (currentId != 0 && currentId != request.notificationId) {
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+            currentId = 0
+            currentMic = false
         }
         postWithoutService(getSystemService(NotificationManager::class.java), request)
         return false

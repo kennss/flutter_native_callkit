@@ -6,7 +6,8 @@
  * @author      Kennt Kim
  * @company     Calida Lab
  * @created     2026-12-18
- * @lastUpdated 2026-12-21 (proximity: applyProximity holds the proximity screen-off while the live call is on the
+ * @lastUpdated 2026-12-30 (one incoming UI at a time — design §7.2: the ringing notification shows a banner only
+ *              while the incoming screen is not in front; applyRingingNotice). Earlier 2026-12-21 (proximity: applyProximity holds the proximity screen-off while the live call is on the
  *              earpiece and not ringing in, from changed() and onRoute — design 2026-12-21-call-proximity-design.md
  *              §3). Earlier 2026-12-19 (SnowChat P4 review round 2: a second report of a live incoming id adds the extra
  *              entries the record lacks — the push nonce a cancel push is matched with, when the app reported
@@ -26,6 +27,9 @@
  *  - PlatformPort / SchedulerPort / AudioPort: what the controller asks of Android (fakes in tests)
  *  - HostState / MutableHostState: the host activity, read live (HostTracker in the app, a settable one in tests)
  *  - CallSession: the plumbing of one call's requests in flight (design §7.7)
+ *  - CallController.onIncomingScreen(screen, inFront): the incoming screen came to the front or left it
+ *  - CallController.onDisplayBack(screen): the display is on again after the screen left the front with it off
+ *  - CallController.applyRingingNotice(record): banner or no banner for the ringing call (design §7.2)
  *  - CallController.applyProximity(): the proximity screen-off follows wantsProximity of the live call (Proximity.kt)
  */
 
@@ -58,7 +62,14 @@ fun Reply.ok(value: Any? = null) = done(value, null)
 
 fun Reply.fail(failure: Failure) = done(null, failure)
 
-enum class NotificationKind { RINGING, ONGOING, ENDING }
+enum class NotificationKind {
+    /** Ringing: a banner over what the user is doing, or the full-screen intent on a locked phone. */
+    RINGING,
+    /** Ringing with the incoming screen in front (or about to be): in the shade only, no banner over the screen. */
+    RINGING_QUIET,
+    ONGOING,
+    ENDING,
+}
 
 interface PlatformPort {
     /**
@@ -75,6 +86,8 @@ interface PlatformPort {
     /** Opens the host activity with a neutral launcher intent (design §7.2). */
     fun launchHost(): Boolean
     fun openIncomingScreen(): Boolean
+    /** The display is on and no lock screen is up: a notification shows as a banner, not as the full screen. */
+    fun phoneInUse(): Boolean
     fun canUseFullScreenIntent(): Boolean
     fun openFullScreenIntentSettings(): Boolean
 }
@@ -134,6 +147,14 @@ class CallController(
         var ringTimer: Cancellable? = null
         /** Replies waiting for Telecom's add: they all get its result; null once it came. */
         var addReplies: MutableList<Reply>? = null
+        /** Running while the incoming screen may still open: the banner waits for it (design §7.2). */
+        var screenWait: Cancellable? = null
+        /** The app asked for the incoming screen (showIncomingScreen): the banner waits longer, once per call. */
+        var screenAsked = false
+        /** The incoming screen was in front, so the full-screen intent has nothing left to open. */
+        var screenSeen = false
+        /** The ringing notification was last posted without a banner. */
+        var quiet = false
         /** Callers of an answer already on its way to Telecom: one request, one result (null = answered). */
         var answering: MutableList<(Failure?) -> Unit>? = null
     }
@@ -155,6 +176,86 @@ class CallController(
     private fun changed() {
         applyProximity()
         observers.toList().forEach { it() }
+    }
+
+    /** The incoming screens in front, by the token each Activity keeps over a rotation. */
+    private val screens = HashSet<Any>()
+
+    /**
+     * The incoming screen came to the front or left it. A screen of the call before may leave after this call's
+     * came, so each is counted by its own [screen] token.
+     */
+    fun onIncomingScreen(screen: Any, inFront: Boolean) {
+        val changed = if (inFront) screens.add(screen) else screens.remove(screen)
+        if (!changed) return
+        val r = ringingCall ?: return
+        if (inFront) {
+            stopScreenWait(r.id)
+            sessions[r.id]?.screenSeen = true
+        }
+        applyRingingNotice(r)
+    }
+
+    /**
+     * The display is back on after [screen] left the front with it off. Mostly the screen is back at once; if it is
+     * not (something else opened over it), the call is shown as if no screen had come yet.
+     */
+    fun onDisplayBack(screen: Any) {
+        if (!screens.remove(screen) || screens.isNotEmpty()) return
+        val r = ringingCall ?: return
+        sessions[r.id]?.screenSeen = false
+        waitForScreen(r, SCREEN_START_MS)
+    }
+
+    /**
+     * One incoming UI at a time (design §7.2): with the incoming screen in front, a banner of the same call would
+     * lie over it. The banner is for a user who does not see the screen — none opened, or the user left it while the
+     * call still rings.
+     */
+    private fun applyRingingNotice(r: CallRecord) {
+        val s = sessions[r.id] ?: return
+        // Not shown yet, over, or answered: another place posts its notification.
+        if (store.live(r.id) !== r || !r.added || r.phase != CallPhase.RINGING || s.answering != null) return
+        if (s.quiet == wantsQuiet(s)) return
+        postRinging(r, r.micHeld) { held -> r.micHeld = held }
+    }
+
+    private fun wantsQuiet(s: CallSession): Boolean = screens.isNotEmpty() || s.screenWait != null
+
+    /** Posts the ringing notification as the rule wants it now. */
+    private fun postRinging(r: CallRecord, mic: Boolean, onMic: (Boolean) -> Unit = { held -> if (held) r.micHeld = true }) {
+        val s = sessions[r.id]
+        val wasQuiet = s?.quiet == true
+        val quiet = s != null && wantsQuiet(s)
+        s?.quiet = quiet
+        if (quiet) return platform.foreground(r, NotificationKind.RINGING_QUIET, mic, onMic)
+        // The user left the screen on the lock screen: the call's card is there. An alert would not show as a banner,
+        // but would light the display again at the next press of the power button.
+        val leftOnLockScreen = s?.screenSeen == true && !platform.phoneInUse()
+        if (!wasQuiet || leftOnLockScreen) return platform.foreground(r, NotificationKind.RINGING, mic, onMic)
+        // As a new notification: for an updated one Android shows no banner a second time and never opens the full
+        // screen — also not when the display goes off a moment after this post.
+        val old = r.notificationId
+        r.notificationId = nextNotificationId()
+        platform.foreground(r, NotificationKind.RINGING, mic, onMic)
+        platform.cancel(old)
+    }
+
+    /** Holds the banner back for [ms]: the incoming screen may be about to open. */
+    private fun waitForScreen(r: CallRecord, ms: Long) {
+        val s = sessions[r.id] ?: return
+        s.screenWait?.cancel()
+        s.screenWait = scheduler.after(ms) {
+            s.screenWait = null
+            applyRingingNotice(r)
+        }
+    }
+
+    private fun stopScreenWait(id: String) {
+        sessions[id]?.let {
+            it.screenWait?.cancel()
+            it.screenWait = null
+        }
     }
 
     /** What the proximity port was last told; the port is called only when the rule's answer changes. */
@@ -366,7 +467,14 @@ class CallController(
         if (r.direction != CallDirection.INCOMING || r.phase != CallPhase.RINGING || !host.resumed) {
             return reply.fail(Failure.REFUSED)
         }
-        if (platform.openIncomingScreen()) reply.ok() else reply.fail(Failure.REFUSED)
+        if (!platform.openIncomingScreen()) return reply.fail(Failure.REFUSED)
+        // The running wait gets the time a screen needs to start, once: an app that keeps asking for a screen that
+        // never comes does not hold the banner back.
+        sessions[r.id]?.let {
+            if (!it.screenAsked && it.screenWait != null) waitForScreen(r, SCREEN_START_MS)
+            it.screenAsked = true
+        }
+        reply.ok()
     }
 
     fun canUseFullScreenIntent(): Boolean = platform.canUseFullScreenIntent()
@@ -417,9 +525,8 @@ class CallController(
     fun onHostChanged() {
         val r = store.liveRecord ?: return
         if (!r.added) return
-        val ringing = r.direction == CallDirection.INCOMING && r.phase == CallPhase.RINGING
-        val kind = if (ringing) NotificationKind.RINGING else NotificationKind.ONGOING
-        platform.foreground(r, kind, r.micHeld) { held -> if (held) r.micHeld = true }
+        if (r.direction == CallDirection.INCOMING && r.phase == CallPhase.RINGING) return postRinging(r, r.micHeld)
+        platform.foreground(r, NotificationKind.ONGOING, r.micHeld) { held -> if (held) r.micHeld = true }
     }
 
     fun onHostResumed() {
@@ -478,6 +585,7 @@ class CallController(
             Diag.error("Telecom refused ${r.tag}")
             val s = sessions.remove(r.id)
             s?.ringTimer?.cancel()
+            s?.screenWait?.cancel()
             store.remove(r.id)
             // An incoming id Telecom refused must not ring again from a late push.
             if (r.direction == CallDirection.INCOMING) {
@@ -534,7 +642,13 @@ class CallController(
     private fun show(r: CallRecord) {
         if (r.direction == CallDirection.INCOMING) {
             // Ringing: phoneCall only — the microphone is refused while ringing (S-2 ②).
-            platform.foreground(r, NotificationKind.RINGING, false) { held -> r.micHeld = held }
+            // The app in front opens the incoming screen itself (showIncomingScreen): give it the time to ask. Not
+            // on a locked phone or with the display off: Android starts the full-screen intent only for a
+            // notification's first post, so that one has to be the loud one.
+            if (host.resumed && platform.phoneInUse()) {
+                waitForScreen(r, if (sessions[r.id]?.screenAsked == true) SCREEN_START_MS else SCREEN_ASK_MS)
+            }
+            postRinging(r, false) { held -> r.micHeld = held }
             ringer.start()
             r.bump()
             hub.post(CallEventWire.shown(r), r.id, clock())
@@ -652,7 +766,7 @@ class CallController(
         }
         val control = s.control ?: return done(Failure.REFUSED)
         try {
-            platform.foreground(r, NotificationKind.RINGING, true) { held -> r.micHeld = held }
+            postRinging(r, true) { held -> r.micHeld = held }
         } catch (e: Exception) {
             Diag.error("answer not started ${r.tag}: ${e.javaClass.simpleName}")
             return done(Failure.failed("the call could not be answered"))
@@ -667,6 +781,8 @@ class CallController(
             if (s.answering !== callers) return@launch
             s.answering = null
             callers.forEach { it(if (ok) null else Failure.REFUSED) }
+            // Refused: it rings on, and the screen may have gone while the answer was on its way.
+            applyRingingNotice(r)
         }
     }
 
@@ -726,6 +842,7 @@ class CallController(
         if (store.live(r.id) !== r) return
         val s = sessions.remove(r.id)
         s?.ringTimer?.cancel()
+        s?.screenWait?.cancel()
         // Requests still waiting for Telecom: the call is over.
         s?.let { settleAdd(it, Failure.ALREADY_ENDED) }
         s?.answering?.let { callers ->
@@ -773,6 +890,11 @@ class CallController(
     // endregion
 
     companion object {
+        /** With the app in front, how long the banner waits for showIncomingScreen (device log: asked after 10 ms). */
+        const val SCREEN_ASK_MS = 500L
+        /** After showIncomingScreen, how long the banner waits for the screen to start. */
+        const val SCREEN_START_MS = 2_000L
+
         /** EndCause → android.telecom.DisconnectCause code (design §4.3). */
         fun disconnectCode(cause: EndCause): Int = when (cause) {
             EndCause.DECLINED_BY_USER -> DisconnectCause.REJECTED

@@ -5,7 +5,7 @@
  * @author      Kennt Kim
  * @company     Calida Lab
  * @created     2026-12-18
- * @lastUpdated 2026-12-19 (SnowChat P4 review round 2: a record's extra gains the entries a later report of the
+ * @lastUpdated 2026-12-30 (a ringing call's notification id can change — design §7.2). Earlier 2026-12-19 (SnowChat P4 review round 2: a record's extra gains the entries a later report of the
  *              same live incoming id carries — CallController.mergeExtra). Earlier 2026-12-18 (design 7th: no creation
  *              time or pending end cause — nothing read them)
  *
@@ -79,8 +79,11 @@ class CallRecord(
     var extra: Map<String, String>,
     /** In memory only; never logged, never in Telecom or a notification (I-5, D-15). */
     var label: String?,
-    /** Notification id of this call; different per call (design §7.1 step 4). */
-    val notificationId: Int,
+    /**
+     * Notification id of this call; different per call (design §7.1 step 4). A ringing call gets another one when its
+     * banner has to come (again): Android opens the full screen only for a new notification (design §7.2).
+     */
+    var notificationId: Int,
 ) {
     val tag: String = CallTag.make()
     var answered = false
